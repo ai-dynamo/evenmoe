@@ -253,6 +253,8 @@ class AdaptivePlacementPlanner(PlacementPlanner):
 
     name = "adaptive"
     logical_count = "global"
+    # plan() keeps layers whose traffic still fits the committed placement.
+    uses_committed_placement = True
 
     def __init__(
         self,

@@ -184,12 +184,13 @@ Implement the new placement logic in this method and return these fields:
 | `logical_to_all_physical_map` | Candidate physical slots for each logical expert; use `-1` for padding |
 | `logical_to_physical_count` | The number of valid physical replicas for each logical expert |
 
-Two optional declarations let the framework ask the policy instead of special-casing it; see [UltraEPPlacementPolicy](src/evenmoe/policies/l1/ultraep.py):
+Three optional declarations let the framework ask the policy instead of special-casing it; see [UltraEPPlacementPolicy](src/evenmoe/policies/l1/ultraep.py) and [AdaptivePlacementPlanner](src/evenmoe/policies/l1/adaptive.py):
 
 | Declaration | When to add it | Framework entry point |
 |---|---|---|
 | Class attribute `logical_count = "per_source_rank"` (default `"global"`) | `plan()` solves from each source EP rank's own counts, so `request.stats.logical_count` is `[ep_size, layers, logical_experts]` rather than the `[1, layers, logical_experts]` EP-wide sum | `MoELoadBalancer.placement_logical_count()`, `aggregate_logical_count()` and `plan_layer_placement()` |
 | Optional method `initial_plan(topology, *, num_logical_experts, num_layers)` | The policy has its own placement before any statistics exist | `MoELoadBalancer.plan_initial_placement()`, which returns `None` for a policy without it |
+| Class attribute `uses_committed_placement = True` (default `False`) | `plan()` reads `request.current`, the placement the framework has committed | `MoELoadBalancer.placement_uses_committed()`; the framework passes `request.current` only when it returns `True` |
 
 **Step 2: Follow Section 6.4 to add the algorithm to EvenMoE's default planner mapping.**
 

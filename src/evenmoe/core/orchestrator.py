@@ -355,6 +355,23 @@ class MoELoadBalancer:
             )
         return view
 
+    def placement_uses_committed(self, placement_policy: str | None = None) -> bool:
+        """Whether an L1 policy reads the framework's committed placement.
+
+        A policy that declares ``uses_committed_placement = True`` reads
+        ``PlacementRequest.current``, so the framework passes the placement it
+        has committed. ``placement_policy`` defaults to the configured one, as
+        in :meth:`placement_logical_count`. False when no placement policy is
+        configured.
+        """
+
+        if placement_policy is None:
+            if self._configured_placement_policy.is_disabled:
+                return False
+            placement_policy = self._configured_placement_policy.name
+        planner = self._placement_planner(placement_policy)
+        return bool(getattr(planner, "uses_committed_placement", False))
+
     def aggregate_logical_count(
         self,
         local_count: object,

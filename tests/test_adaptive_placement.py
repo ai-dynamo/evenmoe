@@ -175,21 +175,11 @@ def test_threshold_and_gain_gate_the_move():
     assert strict.metadata["replanned_layers"] == ()
 
 
-def test_sglang_adapter_hands_the_committed_placement_to_adaptive_only():
-    live = SimpleNamespace(
-        ep_size=2,
-        num_logical_experts=2,
-        num_physical_experts=4,
-        num_local_physical_experts=2,
-        physical_to_logical_map=torch.tensor([[0, 1, 0, 1], [1, 0, 1, 0]]),
-        logical_to_all_physical_map=torch.tensor([[[0, 2], [1, 3]], [[1, 3], [0, 2]]]),
-        logical_to_all_physical_map_num_valid=torch.tensor([[2, 2], [2, 2]]),
-        logical_to_rank_dispatch_physical_map=None,
-    )
+def _sglang_context(live, eplb_algorithm="adaptive"):
     config = SimpleNamespace(
         moe=SimpleNamespace(
             moe_load_balancer_algorithm="dynamic",
-            eplb_algorithm="adaptive",
+            eplb_algorithm=eplb_algorithm,
             ep_num_redundant_experts=2,
             ep_join_mode=None,
         )
@@ -210,15 +200,32 @@ def test_sglang_adapter_hands_the_committed_placement_to_adaptive_only():
             expert_location_metadata=live,
             expert_distribution_recorder=Mock(),
             experts_capturer=Mock(),
+            moe_load_balancer=None,
         ),
     )
+    return ctx, config
+
+
+def test_sglang_adapter_hands_the_committed_placement_to_adaptive_only():
+    live = SimpleNamespace(
+        ep_size=2,
+        num_logical_experts=2,
+        num_physical_experts=4,
+        num_local_physical_experts=2,
+        physical_to_logical_map=torch.tensor([[0, 1, 0, 1], [1, 0, 1, 0]]),
+        logical_to_all_physical_map=torch.tensor([[[0, 2], [1, 3]], [[1, 3], [0, 2]]]),
+        logical_to_all_physical_map_num_valid=torch.tensor([[2, 2], [2, 2]]),
+        logical_to_rank_dispatch_physical_map=None,
+    )
+    ctx, config = _sglang_context(live)
+    mlb = MoELoadBalancer.from_algorithm(**to_load_balancer_kwargs(ctx))
+    ctx.resources.moe_load_balancer = mlb
     counts = torch.tensor([[[10.0, 10.0], [10.0, 10.0]]])
     request = to_placement_request(counts, context=ctx)
     assert request.policy.name == "adaptive"
     assert sorted(request.current) == [0, 1]
     assert torch.equal(request.current[1].physical_to_logical_map, live.physical_to_logical_map[1])
     # balanced traffic: the committed placement stays as it is
-    mlb = MoELoadBalancer.from_algorithm(**to_load_balancer_kwargs(ctx))
     plan = mlb.plan_placement(request)
     assert torch.equal(plan.physical_to_logical_map, live.physical_to_logical_map)
     # startup (nothing committed yet) and other policies get no committed placement
@@ -295,3 +302,37 @@ def test_sglang_adapter_reads_the_committed_placement_from_host_copies():
         assert torch.equal(snap.logical_to_physical_candidates, l2p[layer][:, :2])
         assert snap.logical_to_physical_count.tolist() == [2, 2]
         assert snap.ep_size == 2
+
+
+def test_sglang_adapter_asks_the_balancer_instead_of_matching_names():
+    live = SimpleNamespace(
+        num_logical_experts=2,
+        num_physical_experts=4,
+        num_local_physical_experts=2,
+        physical_to_logical_map=torch.tensor([[0, 1, 0, 1]]),
+        logical_to_all_physical_map=torch.tensor([[[0, 2], [1, 3]]]),
+        logical_to_all_physical_map_num_valid=torch.tensor([[2, 2]]),
+        logical_to_rank_dispatch_physical_map=None,
+    )
+    ctx, _ = _sglang_context(live)
+    counts = torch.tensor([[[10.0, 10.0]]])
+    # a policy that declares it reads the committed placement gets it, whatever its name
+    ctx.resources.moe_load_balancer = SimpleNamespace(
+        placement_uses_committed=lambda name: name == "my-planner"
+    )
+    assert sorted(to_placement_request(counts, context=ctx, algorithm="my-planner").current) == [0]
+    assert to_placement_request(counts, context=ctx, algorithm="adaptive").current is None
+    # without a balancer to ask, nothing is passed
+    ctx.resources.moe_load_balancer = None
+    assert to_placement_request(counts, context=ctx, algorithm="adaptive").current is None
+
+
+def test_balancer_reports_which_placement_policies_read_the_committed_placement():
+    mlb = MoELoadBalancer.from_algorithm(
+        "dynamic", ep_size=2, source_rank=0, experts_per_rank=2, placement_policy="adaptive"
+    )
+    assert mlb.placement_uses_committed() is True
+    assert mlb.placement_uses_committed("adaptive") is True
+    assert mlb.placement_uses_committed("auto") is False
+    with pytest.raises(ValueError, match="Unknown placement policy"):
+        mlb.placement_uses_committed("no-such-policy")

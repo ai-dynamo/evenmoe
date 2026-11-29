@@ -154,10 +154,10 @@ def to_placement_request(
     if num_physical_experts is None or num_local_physical_experts is None or num_nodes is None:
         raise ValueError("Placement requires a context or explicit expert and node counts.")
 
-    # A planner that decides per layer whether to move (``adaptive``) needs the
-    # placement SGLang has committed. None at startup, before the first commit.
+    # A policy that reads the committed placement (``adaptive``) gets SGLang's.
+    # None at startup, before the first commit.
     current = None
-    if context is not None and algorithm == "adaptive":
+    if context is not None and _uses_committed_placement(context, algorithm):
         live = getattr(context.resources, "expert_location_metadata", None)
         if live is not None:
             current = _committed_placement(live)
@@ -176,6 +176,19 @@ def to_placement_request(
         ),
         current=current,
     )
+
+
+def _uses_committed_placement(context: RuntimeContext, algorithm: str | None) -> bool:
+    """Ask SGLang's EvenMoE balancer whether ``algorithm`` reads the committed placement."""
+
+    mlb = getattr(context.resources, "moe_load_balancer", None)
+    if mlb is None or algorithm is None:
+        return False
+    try:
+        return bool(mlb.placement_uses_committed(algorithm))
+    except ValueError:
+        # Not a registered placement policy: plan_placement reports it.
+        return False
 
 
 def _committed_placement(live_metadata: Any) -> dict[int, PlacementSnapshot]:
