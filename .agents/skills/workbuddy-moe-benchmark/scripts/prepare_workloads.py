@@ -104,6 +104,7 @@ def sample(pool, seed):
 
 def prepare():
     import tomllib
+
     from transformers import AutoTokenizer
     get_tokenizer = AutoTokenizer.from_pretrained
     tokenizer = get_tokenizer(str(TOKENIZER), trust_remote_code=True, local_files_only=True)
