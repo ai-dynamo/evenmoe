@@ -336,3 +336,51 @@ def test_balancer_reports_which_placement_policies_read_the_committed_placement(
     assert mlb.placement_uses_committed("auto") is False
     with pytest.raises(ValueError, match="Unknown placement policy"):
         mlb.placement_uses_committed("no-such-policy")
+
+
+def test_inactive_ep_ranks_fall_back_to_plain_eplb_for_every_layer():
+    recorded = skewed_counts(0, [1, 2])
+    committed = eplb_plan(recorded).physical_to_logical_map
+    drifted = skewed_counts(3, [9, 10, 11])
+    topology = PlacementTopology(
+        num_physical_experts=PHYSICAL,
+        num_local_physical_experts=LOCAL,
+        num_groups=1,
+        num_nodes=1,
+        active_ranks=torch.tensor([True, True, True, False]),
+    )
+    request = PlacementRequest(
+        stats=PlacementStats(logical_count=drifted),
+        topology=topology,
+        policy=PlacementPolicyConfig(name="adaptive"),
+        current=snapshots(committed),
+    )
+    plan = AdaptivePlacementPlanner(min_rows_per_slot=0.0).plan(request)
+    assert plan.metadata["adaptive"] == "inactive EP ranks"
+    assert torch.equal(plan.physical_to_logical_map, eplb_plan(drifted).physical_to_logical_map)
+    # every rank active: the per-layer decision applies again
+    active = PlacementRequest(
+        stats=request.stats,
+        topology=TOPOLOGY,
+        policy=request.policy,
+        current=request.current,
+    )
+    assert "adaptive" not in AdaptivePlacementPlanner(min_rows_per_slot=0.0).plan(active).metadata
+
+
+def test_tunables_are_validated():
+    counts = skewed_counts(0, [1, 2])
+    for kw in ({"threshold": 0.9}, {"min_gain": -0.1}, {"min_rows_per_slot": -1.0}):
+        with pytest.raises(ValueError, match="Adaptive placement needs"):
+            adaptive_plan(counts, **kw)
+
+
+def test_only_a_check_that_moves_something_logs_at_info(caplog):
+    recorded = skewed_counts(0, [1, 2])
+    committed = eplb_plan(recorded).physical_to_logical_map
+    logger = "evenmoe.policies.l1.adaptive"
+    with caplog.at_level("DEBUG", logger=logger):
+        adaptive_plan(recorded * 3, snapshots(committed))
+        adaptive_plan(skewed_counts(3, [9, 10, 11]), snapshots(committed), threshold=1.0)
+    levels = [r.levelname for r in caplog.records if r.name == logger]
+    assert levels == ["DEBUG", "INFO"]

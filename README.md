@@ -53,9 +53,9 @@ Support below refers to EvenMoE's `main`-branch adapters; serving requires the c
 
 Compose L2 policies with `+`, for example `lplb+waterfill` or `ultraep+waterfill`, subject to the framework support above.
 
-² Adaptive starts from the recorded placement and, at every periodic rebalance, re-plans a layer only when its recent traffic no longer fits it. It needs the committed placement from the framework, which the vLLM adapter does not pass yet. See [SGLang](#sglang).
-
 ¹ METRO acts on decode steps and needs the vLLM integration's METRO decode-routing fixes. In vLLM it helps only at small decode batches: on DeepSeek-V3 EP8 (H20) with 64 redundant experts it lowered TPOT by 4.4% at 1 request per rank and raised it from 16 requests per rank. See [vLLM](#vllm).
+
+² Adaptive starts from the recorded placement and, at every periodic rebalance, re-plans a layer only when its recent traffic no longer fits it. It needs the committed placement from the framework, which the vLLM adapter does not pass yet. See [SGLang](#sglang).
 
 ## Performance
 

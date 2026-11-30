@@ -9,29 +9,30 @@ depends on the new traffic, so it cannot be decided when the placement is
 recorded. This planner decides it online, per layer, every time the framework
 asks for a rebalance:
 
-* it plans a fresh EPLB placement from the window's counts;
-* for every layer it compares the window's rank imbalance (max / mean of the
+* for every layer it measures the window's rank imbalance (max / mean of the
   routed rows per EP rank, a logical expert's rows split evenly over its
-  replicas) under the committed placement with the fresh one;
-* a layer keeps its committed placement unless that imbalance exceeds
-  ``threshold`` **and** a fresh placement lowers it by at least ``min_gain``
-  on samples it was not fitted on (fit on half of the window, score on the
-  other half, both ways), so a re-plan that would only fit the window's noise
-  is not made; stable layers therefore never move a byte;
+  replicas) under the committed placement;
+* only a layer whose imbalance exceeds ``threshold`` gets a fresh EPLB plan,
+  and it is re-planned only if that plan lowers the imbalance by at least
+  ``min_gain`` on samples it was not fitted on (fit on half of the window,
+  score on the other half, both ways), so a re-plan that would only fit the
+  window's noise is not made; stable layers therefore never move a byte;
 * a re-planned layer is relabelled to the committed one before it is
   returned: the fresh plan's ranks are matched to the committed ranks that
   already hold most of their experts, and within a rank an expert stays in
   the slot it already occupies, so the framework moves only what changed.
 
 Without a committed placement in ``PlacementRequest.current`` (for example
-the startup placement computed from a recorded distribution) it returns the
-fresh EPLB plan unchanged, identical to the ``auto`` EPLB policy.
+the startup placement computed from a recorded distribution), or while some EP
+ranks are inactive (elastic EP), it returns the fresh EPLB plan for every
+layer, identical to the base EPLB policy.
 
 A layer is judged only when the window holds enough routed rows for its
 imbalance to mean something (``min_rows_per_slot`` per physical slot on
 average); a window of a few decode steps leaves every layer as it is.
 
-Tunables (environment, read on first use): ``EVENMOE_ADAPTIVE_THRESHOLD``
+Tunables (constructor arguments, else the environment, read at every plan):
+``EVENMOE_ADAPTIVE_THRESHOLD``
 (default 1.05), ``EVENMOE_ADAPTIVE_MIN_GAIN`` (default 0.03),
 ``EVENMOE_ADAPTIVE_MIN_ROWS_PER_SLOT`` (default 200) and
 ``EVENMOE_ADAPTIVE_BASE`` (EPLB variant for the fresh plan, default ``auto``).
@@ -42,7 +43,7 @@ from __future__ import annotations
 import logging
 import os
 import time
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 
 import torch
 from torch import Tensor
@@ -219,7 +220,7 @@ def maps_from_physical_to_logical(
 def held_out_gain(
     sub_count: Tensor,
     committed: Tensor,
-    fresh_plan,
+    fresh_plan: Callable[[Tensor], tuple[Tensor, Tensor, Tensor]],
     ep_size: int,
     *,
     fallback: Tensor,
@@ -326,17 +327,23 @@ class AdaptivePlacementPlanner(PlacementPlanner):
 
         current: Mapping[int, PlacementSnapshot] | None = request.current
         num_layers, num_logical = logical_count.shape[1:]
+        reason = None
         if not current or any(layer not in current for layer in range(num_layers)):
-            # No committed placement to keep (startup): plain EPLB.
-            logger.info(
-                "adaptive placement: no committed placement, planning every layer with EPLB"
-            )
+            reason = "no committed placement"  # startup
+        elif topology.active_ranks is not None and not bool(
+            torch.as_tensor(topology.active_ranks).all()
+        ):
+            # The per-layer imbalance and the relabelling assume every EP rank
+            # serves; while some are inactive, defer to the base EPLB variant.
+            reason = "inactive EP ranks"
+        if reason is not None or current is None:
+            logger.info("adaptive placement: %s, planning every layer with EPLB", reason)
             p2l, l2p, count = fresh_plan(logical_count)
             return PlacementPlan(
                 physical_to_logical_map=p2l,
                 logical_to_all_physical_map=l2p,
                 logical_to_physical_count=count,
-                metadata={**metadata, "adaptive": "no committed placement"},
+                metadata={**metadata, "adaptive": reason},
             )
 
         committed = torch.stack(
@@ -380,7 +387,8 @@ class AdaptivePlacementPlanner(PlacementPlanner):
                 moved += int((out[layer] != committed[layer]).sum())
                 replanned.append(layer)
 
-        logger.info(
+        # Every rank logs every check; only a check that moves something is news.
+        (logger.info if replanned else logger.debug)(
             "adaptive placement: %d/%d layers with enough rows, %d over %.3f, re-planned %d (%s), "
             "moved %d slots; max imbalance %.3f -> %.3f; %.1f ms",
             int(enough.sum()),
