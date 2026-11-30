@@ -291,6 +291,63 @@ def test_zero_moves_matches_greedy(metadata_override):
 
 
 @pytest.mark.unit
+@pytest.mark.parametrize(
+    "env,moves,early_exit",
+    [
+        ({}, 32, True),
+        ({"EVENMOE_METRO_MOVES": "0"}, 0, True),
+        ({"EVENMOE_METRO_MOVES": "8", "EVENMOE_METRO_EARLY_EXIT": "0"}, 8, False),
+    ],
+)
+def test_framework_built_router_reads_knobs_from_the_environment(
+    monkeypatch, env, moves, early_exit
+):
+    for name in ("EVENMOE_METRO_MOVES", "EVENMOE_METRO_EARLY_EXIT"):
+        monkeypatch.delenv(name, raising=False)
+    for name, value in env.items():
+        monkeypatch.setenv(name, value)
+    balancer, _ = _balancer([0.0] * 6)
+    balancer.on_placement_committed(_placement())
+
+    decision = balancer.route_tokens(_request([[0, 1], [2, -1]]))
+
+    assert decision.metadata["repair_moves"] == moves
+    want = [[6, 3], [1, -1]] if moves else [[0, 3], [1, -1]]
+    assert decision.routed_physical_topk_ids.tolist() == want
+    router = balancer._routing_policies["metro"]
+    assert (router.moves, router.early_exit) == (moves, early_exit)
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize(
+    "name,value",
+    [
+        ("EVENMOE_METRO_MOVES", "-1"),
+        ("EVENMOE_METRO_MOVES", "4097"),
+        ("EVENMOE_METRO_MOVES", "many"),
+        ("EVENMOE_METRO_EARLY_EXIT", "maybe"),
+    ],
+)
+def test_invalid_environment_knobs_are_rejected(monkeypatch, name, value):
+    monkeypatch.setenv(name, value)
+    with pytest.raises(ValueError, match=name):
+        _balancer([0.0] * 6)
+
+
+@pytest.mark.unit
+def test_router_records_rank_load():
+    router = MetroL2Router(num_gpus=3)
+    router.prepare_layer(_placement())
+    request = replace(
+        _request([[0, 1], [2, -1]]),
+        global_logical_count=torch.tensor([1.0, 1.0, 1.0, 0.0, 0.0, 0.0]),
+        policies=("metro",),
+    )
+    router.route_tokens(request)
+    assert router._layer_state[0].rank_load.tolist() == [1, 1, 1]
+
+
+@pytest.mark.unit
 def test_peer_counts_join_the_active_set():
     # The peer's logical 3 (single copy on rank 0) is fixed load: METRO then gives
     # [2, 1, 1], already at the bound ceil(4 / 3) = 2, so nothing moves.
@@ -355,7 +412,7 @@ def test_pipeline_declarations():
 
     assert capabilities.consumes_global_logical_count
     assert capabilities.requires_rank_dispatch_map
-    assert capabilities.requires_deepep
+    assert capabilities.supported_a2a_backends == ("deepep",)
     assert not capabilities.supports_concurrent_microbatches
     assert not capabilities.dispatch_fixed_by_placement
     assert capabilities.graph_stability == "stable"
@@ -528,6 +585,7 @@ def test_unsupported_geometry_falls_back_to_current_metro(ranks, num_logical, de
     want = metro_route(ids, counts, **tables.operands())
     assert torch.equal(decision.routed_physical_topk_ids, want)
     assert decision.metadata["repair_moves"] == 0
+    assert router._layer_state[0].rank_load.numel() == 0
     if device == "cuda":
         graph = torch.cuda.CUDAGraph()
         with torch.cuda.graph(graph):
@@ -559,3 +617,76 @@ def test_empty_rank_still_joins_collective(stage):
     decision = balancer.route_tokens(request)
     assert len(collectives.payloads) == 1
     assert decision.routed_physical_topk_ids.shape == (0, 2)
+
+
+@pytest.mark.unit
+def test_unsupported_geometry_warns_once(caplog):
+    generator = torch.Generator().manual_seed(33)
+    p2l, candidates = _random_placement(66, 33, 33, generator)
+    router = MetroL2Router(num_gpus=33)
+    with caplog.at_level("WARNING", logger="evenmoe.policies.l2.metro"):
+        for layer_id in range(3):
+            router.prepare_layer(
+                _placement(p2l.tolist(), candidates.tolist(), ranks=33, layer_id=layer_id)
+            )
+    warnings = [r for r in caplog.records if "without repair" in r.getMessage()]
+    assert len(warnings) == 1
+    assert "66 experts on 33 ranks" in warnings[0].getMessage()
+
+
+@pytest.mark.unit
+def test_supported_geometry_and_zero_moves_do_not_warn(caplog):
+    with caplog.at_level("WARNING", logger="evenmoe.policies.l2.metro"):
+        MetroL2Router(num_gpus=3).prepare_layer(_placement())
+        generator = torch.Generator().manual_seed(33)
+        p2l, candidates = _random_placement(66, 33, 33, generator)
+        MetroL2Router(num_gpus=33, moves=0).prepare_layer(
+            _placement(p2l.tolist(), candidates.tolist(), ranks=33)
+        )
+    assert not [r for r in caplog.records if "without repair" in r.getMessage()]
+
+
+@pytest.mark.integration
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires a CUDA device")
+@pytest.mark.parametrize("moves", [0, 32])
+def test_prepare_layer_builds_the_repair_kernel(monkeypatch, moves):
+    import evenmoe.policies.l2.metro as metro_policy
+
+    calls = []
+    monkeypatch.setattr(
+        metro_policy, "warmup_repair", lambda ranks, **kw: calls.append((ranks, kw))
+    )
+    router = MetroL2Router(num_gpus=3, moves=moves)
+    router.prepare_layer(_placement(device="cuda"))
+    assert calls == ([(3, {"out_dtype": torch.int64})] if moves else [])
+
+
+@pytest.mark.integration
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires a CUDA device")
+def test_leading_dimensions_are_rows_like_metro_route():
+    generator = torch.Generator().manual_seed(5)
+    p2l, _ = _random_placement(256, 8, 64, generator)
+    tables = build_metro_tables(p2l.cuda(), 256, 8)
+    ids = torch.randint(-1, 256, (4, 4, 8), generator=generator, dtype=torch.int32).cuda()
+    counts = torch.bincount(ids[ids >= 0].long(), minlength=256).float()
+    gate = torch.tensor([6], dtype=torch.int32, device="cuda")
+    for moves in (0, 32):
+        got = metro_repair_route(
+            ids, **tables.repair_operands(), counts=counts, num_token_non_padded=gate, moves=moves
+        )
+        flat = metro_repair_route(
+            ids.view(16, 8),
+            **tables.repair_operands(),
+            counts=counts,
+            num_token_non_padded=gate,
+            moves=moves,
+        )
+        assert got.shape == ids.shape
+        assert torch.equal(got.view(16, 8), flat)
+        assert int((got.view(16, 8)[6:] >= 0).sum()) == 0
+    assert torch.equal(
+        metro_repair_route(
+            ids, **tables.repair_operands(), counts=counts, num_token_non_padded=gate, moves=0
+        ),
+        metro_route(ids, counts, **tables.operands(), num_token_non_padded=gate),
+    )

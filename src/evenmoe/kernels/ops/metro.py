@@ -357,17 +357,20 @@ def _route_host(
 
 _HERE = pathlib.Path(__file__).parent.resolve()
 
-_REPAIR_MAX_LOGICAL = 256
+REPAIR_MAX_LOGICAL = 256
 """Experts tracked in the kernel's 256-bit active / edge masks."""
 
-_REPAIR_MAX_RANKS = 32
+REPAIR_MAX_RANKS = 32
 """Ranks addressed by one warp lane each."""
+
+REPAIR_MAX_MOVES = 4096
+"""Largest repair budget the kernel accepts."""
 
 
 def supports_repair(num_logical: int, num_ranks: int) -> bool:
     """Whether the fused kernel covers this geometry."""
 
-    return 0 < num_logical <= _REPAIR_MAX_LOGICAL and 0 < num_ranks <= _REPAIR_MAX_RANKS
+    return 0 < num_logical <= REPAIR_MAX_LOGICAL and 0 < num_ranks <= REPAIR_MAX_RANKS
 
 
 @cache_once
@@ -380,6 +383,23 @@ def _route_module(in_dtype: torch.dtype, out_dtype: torch.dtype, num_ranks: int)
         cuda_wrappers=[("metro_repair_route", f"metro_repair_route<{args}>")],
         source_root=_HERE,
     )
+
+
+def warmup_repair(
+    num_ranks: int,
+    *,
+    in_dtypes: tuple[torch.dtype, ...] = (torch.int32,),
+    out_dtype: torch.dtype = torch.int64,
+) -> None:
+    """Compile and load the repair kernel ahead of the first routed step.
+
+    The module is built with NVCC on first use. Calling this when a placement
+    is committed keeps that compilation out of the first decode step, which an
+    integration may already be capturing into a CUDA graph.
+    """
+
+    for in_dtype in in_dtypes:
+        _route_module(in_dtype, out_dtype, num_ranks)
 
 
 def metro_repair_route(
@@ -395,7 +415,7 @@ def metro_repair_route(
     out_dtype: torch.dtype = torch.int64,
     rank_load: Tensor | None = None,
 ) -> Tensor:
-    """Map logical TopK ids ``[T, K]`` to physical copies after METRO's bounded repair.
+    """Map logical TopK ids ``[..., K]`` to physical copies after METRO's bounded repair.
 
     ``counts`` is the ``[L]`` EP-summed per-logical count (active iff > 0).
     When it is ``None`` the active set is taken from ``logical_topk_ids``
@@ -411,16 +431,21 @@ def metro_repair_route(
     num_logical, num_ranks = physical_by_rank.shape
     if not supports_repair(num_logical, num_ranks):
         raise ValueError(
-            f"METRO bounded repair supports <= {_REPAIR_MAX_LOGICAL} experts and <= {_REPAIR_MAX_RANKS} ranks; "
+            f"METRO bounded repair supports <= {REPAIR_MAX_LOGICAL} experts and <= {REPAIR_MAX_RANKS} ranks; "
             f"got {num_logical} and {num_ranks}."
         )
     if logical_topk_ids.dtype not in (torch.int32, torch.int64):
         raise TypeError(f"logical_topk_ids must be int32 or int64, got {logical_topk_ids.dtype}.")
     if out_dtype not in (torch.int32, torch.int64):
         raise TypeError(f"out_dtype must be int32 or int64, got {out_dtype}.")
-    if moves < 0:
-        raise ValueError("moves must be non-negative.")
-    ids = logical_topk_ids if logical_topk_ids.dim() == 2 else logical_topk_ids.reshape(-1, 1)
+    if not 0 <= moves <= REPAIR_MAX_MOVES:
+        raise ValueError(f"moves must be in [0, {REPAIR_MAX_MOVES}], got {moves}.")
+    # Rows are the leading dimensions and TopK the last, as in ``metro_route``,
+    # so ``num_token_non_padded`` counts the same rows on both paths.
+    if logical_topk_ids.dim() >= 2:
+        ids = logical_topk_ids.reshape(-1, logical_topk_ids.shape[-1])
+    else:
+        ids = logical_topk_ids.reshape(-1, 1)
     ids = ids.contiguous()
     device = ids.device
     if counts is None:
