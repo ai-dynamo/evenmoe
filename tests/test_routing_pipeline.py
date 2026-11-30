@@ -66,7 +66,7 @@ def test_pipeline_capabilities_hide_algorithm_selection_from_framework_glue():
     assert pipeline.capabilities.requires_post_topk_routing
     assert pipeline.capabilities.requires_placement_state
     assert pipeline.capabilities.routes_shared_expert
-    assert pipeline.capabilities.requires_deepep
+    assert pipeline.capabilities.supported_a2a_backends == ("deepep", "megamoe")
     assert not pipeline.capabilities.requires_rank_dispatch_map
 
 
@@ -100,11 +100,22 @@ def test_fake_is_a_pre_topk_preset_with_dynamic_default():
         "waterfill+waterfill",
         "unknown",
         "static+",
+        "",
+        "none",
+        "disabled",
     ],
 )
 def test_routing_pipeline_rejects_invalid_composition(value):
     with pytest.raises(ValueError):
         RoutingPipeline.from_value(value)
+
+
+@pytest.mark.unit
+def test_none_is_the_only_way_to_select_no_routing():
+    pipeline = RoutingPipeline.from_value(None)
+
+    assert pipeline.steps == ()
+    assert pipeline.name == "disabled"
 
 
 class _PreparingRouter:
@@ -284,7 +295,7 @@ def test_pipeline_reads_phase_and_capabilities_from_registered_policy():
         name="external",
         phase=RoutingPhase.SHARED_EXPERT,
         rank_load="local",
-        requires_deepep=True,
+        supported_a2a_backends=("deepep", "megamoe"),
     )
     registry = PolicyRegistry(
         physical_routers={"static": RoutingPipeline.from_value("static").steps[0].spec},
@@ -296,7 +307,7 @@ def test_pipeline_reads_phase_and_capabilities_from_registered_policy():
 
     assert pipeline.policies == ("static", "external")
     assert pipeline.capabilities.routes_shared_expert
-    assert pipeline.capabilities.requires_deepep
+    assert pipeline.capabilities.supported_a2a_backends == ("deepep", "megamoe")
 
 
 @pytest.mark.unit
@@ -330,13 +341,16 @@ def test_from_algorithm_builds_routers_from_policy_declarations():
         source_rank=1,
         experts_per_rank=8,
         registry=registry,
+        placement_policy="external_l1",
         backend="stub",
     )
 
     assert isinstance(mlb._routing_policies["external"], _Router)
     assert (seen["context"].ep_size, seen["context"].source_rank) == (4, 1)
     assert seen["context"].experts_per_rank == 8
+    # placement_policy configures the balancer; it is not a builder option.
     assert seen["context"].options == {"backend": "stub"}
+    assert mlb.placement_policy == "external_l1"
 
 
 @pytest.mark.unit
@@ -404,3 +418,125 @@ def test_default_placement_planners_come_from_the_registry():
     assert set(mlb._placement_planners) == set(builtin_registry().placement_planners)
     assert "ultraep" in mlb._placement_planners
     assert "deepseek_hierarchical" in mlb._placement_planners
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("algorithm", [None, "static", "dynamic", "fake", "lplb"])
+def test_replica_policies_do_not_restrict_a2a_backend(algorithm):
+    assert RoutingPipeline.from_value(algorithm).capabilities.supported_a2a_backends is None
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("algorithm", ["waterfill", "lplb+waterfill", "dynamic+waterfill"])
+def test_waterfill_supports_deepep_and_megamoe(algorithm):
+    assert RoutingPipeline.from_value(algorithm).capabilities.supported_a2a_backends == (
+        "deepep",
+        "megamoe",
+    )
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("algorithm", ["ultraep", "metro", "ultraep+waterfill", "metro+waterfill"])
+def test_deepep_only_policy_keeps_its_restriction(algorithm):
+    assert RoutingPipeline.from_value(algorithm).capabilities.supported_a2a_backends == ("deepep",)
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize(
+    "physical, shared, expected",
+    [
+        (None, None, None),
+        (("megamoe", "deepep"), None, ("megamoe", "deepep")),
+        (None, ("custom",), ("custom",)),
+        (("megamoe", "deepep"), ("deepep", "megamoe"), ("megamoe", "deepep")),
+        (("megamoe", "deepep"), ("deepep",), ("deepep",)),
+        (("megamoe",), ("deepep",), ()),
+    ],
+)
+def test_composition_intersects_backends_and_preserves_preference(physical, shared, expected):
+    registry = PolicyRegistry(
+        physical_routers={
+            "physical": RoutingPolicySpec(
+                "physical", RoutingPhase.PHYSICAL_ROUTING, supported_a2a_backends=physical
+            )
+        },
+        shared_expert_routers={
+            "shared": RoutingPolicySpec(
+                "shared", RoutingPhase.SHARED_EXPERT, supported_a2a_backends=shared
+            )
+        },
+        default_physical_router="physical",
+    )
+    if expected == ():
+        with pytest.raises(ValueError, match="no common supported A2A backend"):
+            RoutingPipeline.from_value("shared", registry=registry)
+    else:
+        assert (
+            RoutingPipeline.from_value(
+                "shared", registry=registry
+            ).capabilities.supported_a2a_backends
+            == expected
+        )
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("backends", [(), ("",), (1,), "deepep"])
+def test_policy_rejects_invalid_backend_restriction(backends):
+    with pytest.raises(ValueError, match="supported_a2a_backends"):
+        RoutingPolicySpec(
+            "external", RoutingPhase.PHYSICAL_ROUTING, supported_a2a_backends=backends
+        )
+
+
+_ULTRAEP_DEPLOYMENT = {
+    "num_redundant_experts": 32,
+    "carries_placement_metadata": True,
+    "ep_size": 8,
+    "num_logical_experts": 256,
+}
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize(
+    "overrides, message",
+    [
+        ({"ep_size": 1}, "more than one rank"),
+        ({"num_redundant_experts": 12}, "redundant experts to split evenly"),
+        ({"num_logical_experts": 250}, "logical experts to split evenly"),
+    ],
+)
+def test_ultraep_reports_its_rank_local_layout_preconditions(overrides, message):
+    """Reported while the framework reads its configuration, not at the first
+    solve in the middle of a forward pass."""
+    reason = RoutingPipeline.from_value("ultraep").is_applicable(
+        ExpertDeploymentConfig(**{**_ULTRAEP_DEPLOYMENT, **overrides})
+    )
+    assert reason is not None and message in reason
+
+
+@pytest.mark.unit
+def test_ultraep_layout_checks_only_what_the_framework_provides():
+    pipeline = RoutingPipeline.from_value("ultraep")
+    assert pipeline.is_applicable(ExpertDeploymentConfig(**_ULTRAEP_DEPLOYMENT)) is None
+    # Without ep_size, the rank-local checks have nothing to check against.
+    assert (
+        pipeline.is_applicable(
+            ExpertDeploymentConfig(num_redundant_experts=12, carries_placement_metadata=True)
+        )
+        is None
+    )
+    # Without the expert count, the remaining checks still run.
+    deployment = {**_ULTRAEP_DEPLOYMENT, "num_logical_experts": None}
+    assert pipeline.is_applicable(ExpertDeploymentConfig(**deployment)) is None
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("algorithm", ["static", "lplb", "waterfill", "lplb+waterfill"])
+def test_rank_local_layout_is_not_a_requirement_of_other_policies(algorithm):
+    deployment = {**_ULTRAEP_DEPLOYMENT, "ep_size": 1, "num_redundant_experts": 3}
+    assert (
+        RoutingPipeline.from_value(algorithm).is_applicable(
+            ExpertDeploymentConfig(**deployment, routes_shared_expert=True)
+        )
+        is None
+    )

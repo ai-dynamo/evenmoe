@@ -12,13 +12,17 @@ contains data translations and stateless context integration functions.
 from evenmoe.adapters.sglang.placement import (
     SGLangPlacementMaps,
     commit_placement,
+    plan_initial_placement,
     to_placement_request,
     to_placement_snapshot,
     to_sglang_maps,
 )
 from evenmoe.adapters.sglang.routing import (
     SGLangRoutingOutput,
+    a2a_backend_from_sglang,
     count_logical_experts,
+    resolve_sglang_a2a_backend,
+    to_deployment_config,
     to_load_balancer_kwargs,
     to_routing_request,
     to_sglang_routing_output,
@@ -27,8 +31,12 @@ from evenmoe.adapters.sglang.routing import (
 __all__ = [
     "SGLangPlacementMaps",
     "SGLangRoutingOutput",
+    "a2a_backend_from_sglang",
     "commit_placement",
     "count_logical_experts",
+    "plan_initial_placement",
+    "resolve_sglang_a2a_backend",
+    "to_deployment_config",
     "to_load_balancer_kwargs",
     "to_placement_request",
     "to_placement_snapshot",
