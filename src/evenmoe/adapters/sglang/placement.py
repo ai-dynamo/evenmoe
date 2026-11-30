@@ -214,8 +214,7 @@ def _committed_placement(live_metadata: Any) -> dict[int, PlacementSnapshot]:
     count = torch.zeros((num_layers, num_logical), dtype=torch.int64).scatter_add_(
         1, p2l, torch.ones_like(p2l)
     )
-    # SGLang pads the candidate table to the physical width; keep the used part.
-    l2p = l2p[..., : int(count.max())]
+    # l2p is padded to the physical width; the planner reads only the used part.
     return {
         layer: (
             to_placement_snapshot(live_metadata, layer)

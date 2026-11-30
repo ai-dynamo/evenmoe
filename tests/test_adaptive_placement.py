@@ -298,8 +298,8 @@ def test_sglang_adapter_reads_the_committed_placement_from_host_copies():
         snap = current[layer]
         assert snap.physical_to_logical_map.device.type == "cpu"
         assert torch.equal(snap.physical_to_logical_map, p2l[layer])
-        # only the used part of SGLang's padded candidate table is kept
-        assert torch.equal(snap.logical_to_physical_candidates, l2p[layer][:, :2])
+        # the planner reads only the used part of SGLang's padded candidate table
+        assert torch.equal(snap.logical_to_physical_candidates[:, :2], l2p[layer][:, :2])
         assert snap.logical_to_physical_count.tolist() == [2, 2]
         assert snap.ep_size == 2
 
@@ -384,3 +384,73 @@ def test_only_a_check_that_moves_something_logs_at_info(caplog):
         adaptive_plan(skewed_counts(3, [9, 10, 11]), snapshots(committed), threshold=1.0)
     levels = [r.levelname for r in caplog.records if r.name == logger]
     assert levels == ["DEBUG", "INFO"]
+
+
+def _blocks(ep_size: int, local: int, seed: int = 0) -> list[list[int]]:
+    """Per-rank expert lists with distinct experts on every rank."""
+    gen = torch.Generator().manual_seed(seed)
+    experts = torch.randperm(ep_size * local, generator=gen).tolist()
+    return [experts[r * local : (r + 1) * local] for r in range(ep_size)]
+
+
+def test_relabelling_matches_nodes_before_ranks():
+    groups = _blocks(ep_size=8, local=3)  # 2 nodes x 4 ranks
+    committed = [e for g in groups for e in g]
+    # the fresh plan holds node 1's ranks on node 0 and the other way round,
+    # each node's ranks also in another order
+    swapped = groups[4:][::-1] + groups[:4][::-1]
+    fresh = [e for g in swapped for e in g]
+    out = relabel_to_committed(fresh, committed, ep_size=8, num_nodes=2)
+    assert out == committed
+
+
+def test_large_matchings_use_a_greedy_match_that_still_finds_exact_overlaps():
+    groups = _blocks(ep_size=32, local=2, seed=1)  # beyond the exact Hungarian size
+    committed = [e for g in groups for e in g]
+    fresh = [e for g in groups[::-1] for e in g]
+    assert relabel_to_committed(fresh, committed, ep_size=32) == committed
+
+
+def test_requests_that_do_not_match_the_committed_placement_fall_back_to_eplb():
+    recorded = skewed_counts(0, [1, 2])
+    committed = eplb_plan(recorded).physical_to_logical_map
+    drifted = skewed_counts(3, [9, 10, 11])
+    # a one-layer request (per-layer refresh) with the whole model's committed placement
+    one_layer = drifted[:, 2:3, :]
+    plan = adaptive_plan(one_layer, snapshots(committed))
+    assert plan.metadata["adaptive"] == "committed placement covers other layers"
+    assert torch.equal(plan.physical_to_logical_map, eplb_plan(one_layer).physical_to_logical_map)
+    # a committed placement of another physical width (elastic EP scaling)
+    wider = {
+        layer: PlacementSnapshot(
+            layer_id=layer,
+            num_logical_experts=LOGICAL,
+            num_physical_experts=PHYSICAL + LOCAL,
+            ep_size=EP + 1,
+            num_local_physical_experts=LOCAL,
+            physical_to_logical_map=torch.zeros(PHYSICAL + LOCAL, dtype=torch.int64),
+            logical_to_physical_candidates=torch.zeros(LOGICAL, 1, dtype=torch.int64),
+            logical_to_physical_count=torch.ones(LOGICAL, dtype=torch.int64),
+        )
+        for layer in range(LAYERS)
+    }
+    plan = adaptive_plan(drifted, wider)
+    assert plan.metadata["adaptive"] == "committed placement has another physical width"
+
+
+def test_an_unknown_base_variant_is_rejected_with_the_valid_names():
+    with pytest.raises(ValueError, match="not an EPLB variant"):
+        adaptive_plan(skewed_counts(0, [1, 2]), base="adaptive")
+
+
+def test_a_framework_that_never_passes_the_committed_placement_is_warned_once(caplog):
+    planner = AdaptivePlacementPlanner(min_rows_per_slot=0.0)
+    request = PlacementRequest(
+        stats=PlacementStats(logical_count=skewed_counts(0, [1, 2])),
+        topology=TOPOLOGY,
+        policy=PlacementPolicyConfig(name="adaptive"),
+    )
+    with caplog.at_level("WARNING", logger="evenmoe.policies.l1.adaptive"):
+        for _ in range(4):  # startup, then three rebalances without it
+            planner.plan(request)
+    assert sum("does not pass PlacementRequest.current" in r.message for r in caplog.records) == 1

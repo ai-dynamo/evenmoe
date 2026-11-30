@@ -55,13 +55,20 @@ from evenmoe.core.types import (
     PlacementRequest,
     PlacementSnapshot,
 )
-from evenmoe.policies.l1.eplb.algorithms import compute_algorithm, rebalance_experts
+from evenmoe.policies.l1.eplb.algorithms import (
+    EplbAlgorithm,
+    compute_algorithm,
+    rebalance_experts,
+)
 
 logger = logging.getLogger(__name__)
 
 _DEFAULT_THRESHOLD = 1.05
 _DEFAULT_MIN_GAIN = 0.03
 _DEFAULT_MIN_ROWS_PER_SLOT = 200.0
+# Matchings up to this size use the exact Hungarian algorithm (pure Python,
+# O(n^3)); larger ones a greedy match by overlap, which costs O(n^2 log n).
+_EXACT_MATCH_MAX = 16
 
 
 def rank_imbalance(physical_to_logical: Tensor, count: Tensor, ep_size: int) -> Tensor:
@@ -132,16 +139,45 @@ def _assignment(weight: list[list[int]]) -> list[int]:
     return match
 
 
+def _match(weight: list[list[int]]) -> list[int]:
+    """Rows to columns, maximizing the summed weight: exact when small, greedy when large."""
+
+    n = len(weight)
+    if n <= _EXACT_MATCH_MAX:
+        return _assignment(weight)
+    order = sorted((-weight[i][j], i, j) for i in range(n) for j in range(n))
+    match, taken = [-1] * n, [False] * n
+    for _, i, j in order:
+        if match[i] < 0 and not taken[j]:
+            match[i], taken[j] = j, True
+    return match
+
+
+def _overlap(a: list[int], b: list[int]) -> int:
+    """Experts two slot lists share, counting replicas."""
+
+    left: dict[int, int] = {}
+    for e in a:
+        left[e] = left.get(e, 0) + 1
+    hit = 0
+    for e in b:
+        if left.get(e, 0) > 0:
+            left[e] -= 1
+            hit += 1
+    return hit
+
+
 def relabel_to_committed(
     fresh: list[int], committed: list[int], *, ep_size: int, num_nodes: int = 1
 ) -> list[int]:
     """Re-express one layer's fresh placement with minimal weight movement.
 
-    Ranks are interchangeable within a node, and slots within a rank, so the
-    fresh plan's rank groups are matched (inside each node) to the committed
-    ranks holding most of their experts, and an expert already present on its
-    new rank keeps its slot. The result has exactly the fresh plan's per-rank
-    expert multisets, only on different ranks and slots.
+    Nodes are interchangeable, ranks within a node, and slots within a rank.
+    So the fresh plan's nodes are matched to the committed nodes holding most
+    of their experts, then each node's rank groups to the matched node's
+    ranks, and an expert already present on its new rank keeps its slot. The
+    result has exactly the fresh plan's per-rank expert multisets, only on
+    different nodes, ranks and slots.
     """
 
     num_physical = len(fresh)
@@ -150,23 +186,27 @@ def relabel_to_committed(
     groups_new = [fresh[r * local : (r + 1) * local] for r in range(ep_size)]
     groups_old = [committed[r * local : (r + 1) * local] for r in range(ep_size)]
 
-    def overlap(a: list[int], b: list[int]) -> int:
-        left: dict[int, int] = {}
-        for e in a:
-            left[e] = left.get(e, 0) + 1
-        hit = 0
-        for e in b:
-            if left.get(e, 0) > 0:
-                left[e] -= 1
-                hit += 1
-        return hit
+    def node_ranks(node: int) -> list[int]:
+        return list(range(node * ranks_per_node, (node + 1) * ranks_per_node))
 
+    def node_slots(groups: list[list[int]], node: int) -> list[int]:
+        return [e for r in node_ranks(node) for e in groups[r]]
+
+    node_target = _match(
+        [
+            [
+                _overlap(node_slots(groups_new, a), node_slots(groups_old, b))
+                for b in range(num_nodes)
+            ]
+            for a in range(num_nodes)
+        ]
+    )
     target = [0] * ep_size
-    for node in range(num_nodes):
-        ranks = list(range(node * ranks_per_node, (node + 1) * ranks_per_node))
-        weight = [[overlap(groups_new[a], groups_old[b]) for b in ranks] for a in ranks]
-        for i, j in enumerate(_assignment(weight)):
-            target[ranks[i]] = ranks[j]
+    for node_new, node_old in enumerate(node_target):
+        new_ranks, old_ranks = node_ranks(node_new), node_ranks(node_old)
+        weight = [[_overlap(groups_new[a], groups_old[b]) for b in old_ranks] for a in new_ranks]
+        for i, j in enumerate(_match(weight)):
+            target[new_ranks[i]] = old_ranks[j]
 
     out = [0] * num_physical
     for new_rank, rank in enumerate(target):
@@ -269,6 +309,8 @@ class AdaptivePlacementPlanner(PlacementPlanner):
         self._min_gain = min_gain
         self._min_rows_per_slot = min_rows_per_slot
         self._base = base
+        self._plans_without_committed = 0
+        self._warned_single_sample = False
 
     def _tunables(self) -> tuple[float, float, float, str]:
         threshold = self._threshold
@@ -286,6 +328,11 @@ class AdaptivePlacementPlanner(PlacementPlanner):
         if threshold < 1.0 or min_gain < 0.0 or min_rows < 0.0:
             raise ValueError(
                 "Adaptive placement needs threshold >= 1, min_gain >= 0 and min_rows_per_slot >= 0."
+            )
+        if base != "auto" and base not in EplbAlgorithm.__members__:
+            raise ValueError(
+                f"Adaptive placement base {base!r} is not an EPLB variant; use 'auto' or one of "
+                f"{sorted(EplbAlgorithm.__members__)}."
             )
         return threshold, min_gain, min_rows, base
 
@@ -330,13 +377,28 @@ class AdaptivePlacementPlanner(PlacementPlanner):
         reason = None
         if not current or any(layer not in current for layer in range(num_layers)):
             reason = "no committed placement"  # startup
+            self._plans_without_committed += 1
+            if self._plans_without_committed == 2:
+                logger.warning(
+                    "adaptive placement: no committed placement again; the framework adapter "
+                    "does not pass PlacementRequest.current, so every rebalance re-plans every "
+                    "layer like plain EPLB"
+                )
+        elif len(current) != num_layers:
+            # e.g. a one-layer request: current is keyed by model layer.
+            reason = "committed placement covers other layers"
+        elif any(
+            current[layer].num_physical_experts != topology.num_physical_experts
+            for layer in current
+        ):
+            reason = "committed placement has another physical width"  # elastic EP scaling
         elif topology.active_ranks is not None and not bool(
             torch.as_tensor(topology.active_ranks).all()
         ):
             # The per-layer imbalance and the relabelling assume every EP rank
             # serves; while some are inactive, defer to the base EPLB variant.
             reason = "inactive EP ranks"
-        if reason is not None or current is None:
+        if reason is not None or current is None:  # (current is None implies a reason)
             logger.info("adaptive placement: %s, planning every layer with EPLB", reason)
             p2l, l2p, count = fresh_plan(logical_count)
             return PlacementPlan(
@@ -363,6 +425,13 @@ class AdaptivePlacementPlanner(PlacementPlanner):
         replanned: list[int] = []
         moved = 0
         if candidates.numel() > 0:
+            if logical_count.shape[0] < 2 and not self._warned_single_sample:
+                self._warned_single_sample = True
+                logger.warning(
+                    "adaptive placement: a one-sample window cannot confirm a re-plan on held-out "
+                    "samples, so the in-window gain decides; pass per-pass counts to keep the "
+                    "noise guard"
+                )
             sub = logical_count[:, candidates.to(logical_count.device), :]
             fresh, _, _ = fresh_plan(sub)
             fresh = fresh.to("cpu", torch.int64)
@@ -388,28 +457,23 @@ class AdaptivePlacementPlanner(PlacementPlanner):
                 replanned.append(layer)
 
         # Every rank logs every check; only a check that moves something is news.
-        (logger.info if replanned else logger.debug)(
-            "adaptive placement: %d/%d layers with enough rows, %d over %.3f, re-planned %d (%s), "
-            "moved %d slots; max imbalance %.3f -> %.3f; %.1f ms",
-            int(enough.sum()),
-            num_layers,
-            int(candidates.numel()),
-            threshold,
-            len(replanned),
-            ",".join(map(str, replanned)),
-            moved,
-            float(before.max()),
-            float(
-                torch.where(
-                    torch.isin(
-                        torch.arange(num_layers), torch.tensor(replanned, dtype=torch.int64)
-                    ),
-                    after,
-                    before,
-                ).max()
-            ),
-            1e3 * (time.perf_counter() - started),
-        )
+        if replanned or logger.isEnabledFor(logging.DEBUG):
+            final = before.clone()
+            final[replanned] = after[replanned]
+            (logger.info if replanned else logger.debug)(
+                "adaptive placement: %d/%d layers with enough rows, %d over %.3f, re-planned %d "
+                "(%s), moved %d slots; max imbalance %.3f -> %.3f; %.1f ms",
+                int(enough.sum()),
+                num_layers,
+                int(candidates.numel()),
+                threshold,
+                len(replanned),
+                ",".join(map(str, replanned)),
+                moved,
+                float(before.max()),
+                float(final.max()),
+                1e3 * (time.perf_counter() - started),
+            )
         l2p, count = maps_from_physical_to_logical(out, num_logical)
         if replanned != list(range(num_layers)):
             # Kept layers keep the committed replica order too (it decides which
@@ -422,11 +486,10 @@ class AdaptivePlacementPlanner(PlacementPlanner):
                     for layer in kept
                 ]
             )
-            # Candidate tables may be padded far beyond the largest replica count
-            # (SGLang pads them to the physical width): copy only what is used.
-            width = max(l2p.shape[-1], int(n.max()))
-            if width > l2p.shape[-1]:
-                l2p = torch.nn.functional.pad(l2p, (0, width - l2p.shape[-1]), value=-1)
+            # Kept layers are part of ``out``, so l2p is already wide enough. Candidate
+            # tables may be padded far beyond it (SGLang pads them to the physical
+            # width): copy only what is used.
+            width = l2p.shape[-1]
             live = [
                 torch.as_tensor(current[layer].logical_to_physical_candidates)[..., :width].to(
                     "cpu", torch.int64
