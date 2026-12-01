@@ -125,15 +125,15 @@ class MoELoadBalancer:
 
         A policy that reads the global rank load falls back to its declared
         fallback when the per-layer collective is unsafe: with no
-        ``collectives`` and EP size > 1, or on ``a2a_backend`` MegaMoE, which
-        may skip routing on EP ranks without tokens.
+        ``collectives`` and EP size > 1, or on ``a2a_backend`` MegaMoE, where
+        every EP rank entering the collective has not been verified.
         """
 
         pipeline = RoutingPipeline.from_value(algorithm, registry=registry)
         if collectives is None and ep_size > 1:
             unsafe = f"no RoutingCollectives for EP size {ep_size}"
         elif a2a_backend == A2A_MEGAMOE:
-            unsafe = "MegaMoE may skip routing on EP ranks without tokens"
+            unsafe = "every EP rank entering the collective is not verified on MegaMoE"
         else:
             unsafe = None
         if unsafe:
