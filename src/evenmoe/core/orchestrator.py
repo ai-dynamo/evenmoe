@@ -131,13 +131,13 @@ class MoELoadBalancer:
 
         pipeline = RoutingPipeline.from_value(algorithm, registry=registry)
         if collectives is None and ep_size > 1:
-            pipeline = pipeline.without_global_rank_load(
-                f"no RoutingCollectives for EP size {ep_size}"
-            )
+            unsafe = f"no RoutingCollectives for EP size {ep_size}"
         elif a2a_backend == A2A_MEGAMOE:
-            pipeline = pipeline.without_global_rank_load(
-                "MegaMoE may skip routing on EP ranks without tokens"
-            )
+            unsafe = "MegaMoE may skip routing on EP ranks without tokens"
+        else:
+            unsafe = None
+        if unsafe:
+            pipeline = pipeline.without_global_rank_load(unsafe)
         context = RouterBuildContext(
             ep_size=ep_size,
             source_rank=source_rank,

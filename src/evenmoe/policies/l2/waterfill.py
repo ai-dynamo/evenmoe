@@ -29,6 +29,7 @@ from __future__ import annotations
 
 import os
 from dataclasses import replace
+from functools import partial
 
 import torch
 from torch import Tensor
@@ -140,12 +141,7 @@ class WaterfillL2Router(TokenRouter):
                 metadata={"policy": policy.name, "empty": True},
             )
 
-        candidates = (
-            waterfill_option(policy, "candidates")
-            if "candidates" in policy.metadata
-            else self.candidates
-        )
-        allow_all_ranks = candidates == "all"
+        allow_all_ranks = self.candidates == "all"
         if active is not None:
             # Global view: rank_load scores, routed_load sets the fill level.
             rank_load = routed + active
@@ -182,29 +178,34 @@ class WaterfillL2Router(TokenRouter):
 
 
 def _configure(config: RoutingPolicyConfig) -> RoutingPolicySpec:
+    local = replace(
+        ROUTING_POLICY,
+        configure=None,
+        build_router=partial(_build_router, candidates=waterfill_option(config, "candidates")),
+    )
     if waterfill_option(config, "load_view") == "local":
-        return _LOCAL
+        return local
     # Not every rank is guaranteed to enter LPLB's collective, so a second
     # one after it could hang.
     return replace(
-        _LOCAL, rank_load="global", incompatible_with=frozenset({"lplb"}), fallback=_LOCAL
+        local, rank_load="global", incompatible_with=frozenset({"lplb"}), fallback=local
     )
 
 
-def _build_router(context: RouterBuildContext) -> WaterfillL2Router:
+def _build_router(context: RouterBuildContext, candidates: str | None = None) -> WaterfillL2Router:
     return WaterfillL2Router(
         source_rank=context.source_rank,
         world_size=context.ep_size,
         experts_per_rank=context.experts_per_rank,
-        candidates=waterfill_option(None, "candidates"),
+        candidates=candidates or waterfill_option(None, "candidates"),
     )
 
 
-_LOCAL = RoutingPolicySpec(
+ROUTING_POLICY = RoutingPolicySpec(
     "waterfill",
     WaterfillL2Router.phase,
     rank_load="local",
     supported_a2a_backends=(A2A_DEEPEP, A2A_MEGAMOE),
+    configure=_configure,
     build_router=_build_router,
 )
-ROUTING_POLICY = replace(_LOCAL, configure=_configure)

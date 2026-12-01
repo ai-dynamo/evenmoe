@@ -95,12 +95,12 @@ def test_the_default_candidate_set_is_routed(captured):
     assert captured["allow_all_ranks"] is False
 
 
-def test_a_selection_overrides_the_router_candidate_set(captured):
-    router = _router(candidates="routed")
+def test_policy_metadata_selects_the_candidate_set_at_construction(monkeypatch, captured):
+    monkeypatch.setenv("WATERFILL_CANDIDATES", "routed")
+    config = RoutingPolicyConfig(name="waterfill", metadata={"candidates": "all"})
+    mlb = MoELoadBalancer.from_algorithm([config], ep_size=4, source_rank=1, experts_per_rank=2)
 
-    router.route_tokens(
-        _request(), RoutingPolicyConfig(name="waterfill", metadata={"candidates": "all"})
-    )
+    mlb._routing_policies["waterfill"].route_tokens(_request(), config)
 
     assert captured["allow_all_ranks"] is True
 
