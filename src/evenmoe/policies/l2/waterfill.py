@@ -7,8 +7,7 @@ The algorithm is a degenerate L2 case: it does not modify the routed top-k
 (which already lives in physical-id space after the preceding replica router),
 and only decides which EP rank receives each token's shared expert. Two
 independent options shape it, set with ``WATERFILL_LOAD_VIEW`` /
-``WATERFILL_CANDIDATES`` or, per policy, ``RoutingPolicyConfig.metadata``
-(which takes precedence):
+``WATERFILL_CANDIDATES``:
 
 - ``load_view``: ``global`` (default) balances against the EP-wide routed
   load plus every rank's token count, which the orchestrator gathers with one
@@ -51,13 +50,11 @@ _OPTIONS = {
 }
 
 
-def waterfill_option(config: RoutingPolicyConfig | None, option: str) -> str:
-    """``config.metadata[option]``, else its environment variable, else the default."""
+def waterfill_option(option: str) -> str:
+    """The option's environment variable, else its default."""
 
     env, allowed = _OPTIONS[option]
-    value = None if config is None else config.metadata.get(option)
-    if value is None:
-        value = os.environ.get(env) or allowed[0]
+    value = os.environ.get(env) or allowed[0]
     choice = str(value).strip().lower()
     if choice not in allowed:
         raise ValueError(f"Waterfill {option}={value!r} is not one of {', '.join(allowed)}.")
@@ -178,12 +175,14 @@ class WaterfillL2Router(TokenRouter):
 
 
 def _configure(config: RoutingPolicyConfig) -> RoutingPolicySpec:
+    # TODO: read the options from ``config`` once a deployment can pass them.
+    del config
     local = replace(
         ROUTING_POLICY,
         configure=None,
-        build_router=partial(_build_router, candidates=waterfill_option(config, "candidates")),
+        build_router=partial(_build_router, candidates=waterfill_option("candidates")),
     )
-    if waterfill_option(config, "load_view") == "local":
+    if waterfill_option("load_view") == "local":
         return local
     # Not every rank is guaranteed to enter LPLB's collective, so a second
     # one after it could hang.
@@ -197,7 +196,7 @@ def _build_router(context: RouterBuildContext, candidates: str | None = None) ->
         source_rank=context.source_rank,
         world_size=context.ep_size,
         experts_per_rank=context.experts_per_rank,
-        candidates=candidates or waterfill_option(None, "candidates"),
+        candidates=candidates or waterfill_option("candidates"),
     )
 
 

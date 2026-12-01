@@ -95,16 +95,6 @@ def test_the_default_candidate_set_is_routed(captured):
     assert captured["allow_all_ranks"] is False
 
 
-def test_policy_metadata_selects_the_candidate_set_at_construction(monkeypatch, captured):
-    monkeypatch.setenv("WATERFILL_CANDIDATES", "routed")
-    config = RoutingPolicyConfig(name="waterfill", metadata={"candidates": "all"})
-    mlb = MoELoadBalancer.from_algorithm([config], ep_size=4, source_rank=1, experts_per_rank=2)
-
-    mlb._routing_policies["waterfill"].route_tokens(_request(), config)
-
-    assert captured["allow_all_ranks"] is True
-
-
 @pytest.mark.parametrize(("env", "allow_all"), [(None, False), ("routed", False), ("all", True)])
 def test_built_router_reads_the_experiment_override(monkeypatch, captured, env, allow_all):
     if env is not None:
@@ -122,19 +112,11 @@ def test_router_rejects_an_unknown_candidate_set():
         _router(candidates="some")
 
 
-def test_metadata_overrides_the_environment(monkeypatch):
-    monkeypatch.setenv("WATERFILL_LOAD_VIEW", "local")
-    config = RoutingPolicyConfig(name="waterfill", metadata={"load_view": "global"})
-
-    assert waterfill.waterfill_option(config, "load_view") == "global"
-    assert waterfill.waterfill_option(None, "load_view") == "local"
-
-
 def test_an_unknown_option_value_is_an_error(monkeypatch):
     monkeypatch.setenv("WATERFILL_LOAD_VIEW", "both")
 
     with pytest.raises(ValueError, match="load_view='both'"):
-        waterfill.waterfill_option(None, "load_view")
+        waterfill.waterfill_option("load_view")
 
 
 _cuda = pytest.mark.skipif(not torch.cuda.is_available(), reason="requires a CUDA device")
