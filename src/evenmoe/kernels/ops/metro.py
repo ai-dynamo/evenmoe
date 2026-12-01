@@ -12,7 +12,18 @@ possible. Given the EP-summed per-logical token count:
 3. Active experts held by two or more ranks are visited in ascending logical
    id; each goes to the eligible rank with the lowest load (ties go to the
    lowest rank), which then gains one.
-4. Every routed ``(token, slot)`` of logical ``l`` maps to the chosen copy.
+4. Repair: while the busiest rank is above a lower bound on the optimum
+   (``ceil(active / G)`` or the fixed load, whichever is larger), take the
+   busiest rank ``src`` and the least-loaded rank ``dst`` with
+   ``load[src] - load[dst] >= 2`` that ``src`` can reach, and move one expert
+   from ``src`` to ``dst``. ``src`` reaches ``dst`` directly when one of its
+   experts has a copy on ``dst``, or through one ``mid`` rank: one expert moves
+   ``src -> mid`` and another ``mid -> dst``, so only the two ends change load.
+   Ties go to the lowest ``src``, ``dst``, ``mid`` and logical id. At most
+   ``moves`` (default 32) steps; each step lowers ``src`` and never raises the
+   busiest rank. Repair runs on up to 32 EP ranks; larger layouts keep the
+   greedy assignment.
+5. Every routed ``(token, slot)`` of logical ``l`` maps to the chosen copy.
 
 The operators take the per-layer tables as plain tensors; the caller owns
 deriving them from a placement. With ``L`` logical experts, ``G`` EP ranks,
@@ -29,29 +40,25 @@ deriving them from a placement. With ``L`` logical experts, ``G`` EP ranks,
   on device so the tables can be rewritten in place under CUDA graphs.
 
 All tables are int32.
-
-The bounded repair of this assignment lives in this module as well. The
-policy uses the fused CUDA implementation on supported geometries and keeps
-the greedy operator for larger layouts or an explicit zero-move budget.
 """
 
 from __future__ import annotations
 
-import pathlib
-from typing import TYPE_CHECKING
+import itertools
 
 import torch
 import triton
 import triton.language as tl
 from torch import Tensor
 
-from evenmoe.kernels.jit.utils import cache_once, load_jit, make_cpp_args
-
-if TYPE_CHECKING:
-    from tvm_ffi.module import Module
-
 MAX_RANKS = 128
 """The greedy packs ``(load, rank)`` into one int32 key with 7 rank bits."""
+
+REPAIR_MOVES = 32
+"""Default cap on repair steps after the greedy."""
+
+REPAIR_MAX_RANKS = 32
+"""Largest EP size the repair runs on: one int32 rank bitmask per expert."""
 
 _ROUTE_BLOCK = 256
 
@@ -85,6 +92,7 @@ def metro_assign_reference(
     rep_logical: Tensor,
     rep_phys: Tensor,
     num_replicated: Tensor,
+    moves: int = REPAIR_MOVES,
 ) -> Tensor:
     """Host oracle: ``[L]`` int64 chosen physical id per logical expert.
 
@@ -103,13 +111,45 @@ def metro_assign_reference(
     for logical, rank in enumerate(single):
         if active[logical] and rank >= 0:
             load[rank] += 1
-    for logical, row in zip(logicals, phys):
-        if not active[logical]:
-            continue
-        eligible = [g for g in range(num_ranks) if row[g] >= 0]
-        best = min(eligible, key=lambda g: (load[g], g))
-        load[best] += 1
-        chosen[logical] = row[best]
+    if num_ranks > REPAIR_MAX_RANKS:
+        moves = 0
+    bound = max(-(-sum(active) // num_ranks), max(load))
+    rows = [(l, row) for l, row in zip(logicals, phys) if active[l]]
+    holders = [[g for g in range(num_ranks) if row[g] >= 0] for _, row in rows]
+    owner = []
+    for eligible in holders:
+        owner.append(min(eligible, key=lambda g: (load[g], g)))
+        load[owner[-1]] += 1
+    for _ in range(moves):
+        if max(load) <= bound:
+            break
+        # (src, dst) -> lowest row on src with a copy on dst
+        edge: dict[tuple[int, int], int] = {}
+        for i, eligible in enumerate(holders):
+            for dst in eligible:
+                if dst != owner[i]:
+                    edge.setdefault((owner[i], dst), i)
+        paths: list[tuple[int, int, int, int, tuple[int, ...]]] = []
+        for src in range(num_ranks):
+            for dst in range(num_ranks):
+                if load[src] - load[dst] < 2:
+                    continue
+                if (src, dst) in edge:
+                    paths.append((-load[src], load[dst], src, dst, (src, dst)))
+                    continue
+                mid = [m for m in range(num_ranks) if (src, m) in edge and (m, dst) in edge]
+                if mid:
+                    paths.append((-load[src], load[dst], src, dst, (src, mid[0], dst)))
+        if not paths:
+            break
+        path = min(paths)[-1]
+        moved = [edge[hop] for hop in itertools.pairwise(path)]
+        for i, rank in zip(moved, path[1:]):
+            owner[i] = rank
+        load[path[0]] -= 1
+        load[path[-1]] += 1
+    for (logical, row), rank in zip(rows, owner):
+        chosen[logical] = row[rank]
     return torch.tensor(chosen, dtype=torch.int64)
 
 
@@ -165,6 +205,69 @@ def _metro_greedy(
 
 
 @triton.jit
+def _bit_or(a, b):
+    return a | b
+
+
+@triton.jit
+def _rebuild_edges(edges, x, rank, placed, holders, lanes):
+    row = tl.reduce(tl.where(placed & (rank == x), holders, 0), 0, _bit_or)
+    return tl.where(lanes == x, row & ~(1 << x), edges)
+
+
+@triton.jit
+def _metro_repair(load, rank, placed, holders, rs, lanes, bound, moves, G_PAD: tl.constexpr):
+    """Repair steps of the module docstring on the greedy's ``rank`` per row.
+
+    ``holders`` is each row's rank bitmask (one word: at most 32 ranks).
+    ``edges[x]`` is the bitmask of ranks other than ``x`` that hold a copy of
+    an expert now on ``x``; a step only changes the rows of ``src``, ``mid``
+    and ``dst``, so only their entries are rebuilt.
+    """
+
+    bit = 1 << lanes
+    on_rank = placed[:, None] & (rank[:, None] == lanes[None, :])
+    edges = tl.reduce(tl.where(on_rank, holders[:, None], 0), 0, _bit_or) & ~bit
+    step = 0
+    go = (tl.max(load, axis=0) > bound) & (moves > 0)
+    while go:
+        via = ((edges[:, None] >> lanes[None, :]) & 1) != 0
+        reach = edges | (tl.reduce(tl.where(via, edges[None, :], 0), 1, _bit_or) & ~bit)
+        reachable = ((reach[:, None] >> lanes[None, :]) & 1) != 0
+        ok = reachable & (load[:, None] - load[None, :] >= 2)
+        top = tl.max(tl.max(tl.where(ok, load[:, None], -1), axis=1), axis=0)
+        ok &= load[:, None] == top
+        low = tl.min(tl.min(tl.where(ok, load[None, :], 0x7FFFFFFF), axis=1), axis=0)
+        ok &= load[None, :] == low
+        pair = tl.min(
+            tl.min(tl.where(ok, lanes[:, None] * G_PAD + lanes[None, :], 0x7FFFFFFF), axis=1),
+            axis=0,
+        )
+        found = top >= 0
+        src = tl.where(found, pair // G_PAD, 0)
+        dst = tl.where(found, pair % G_PAD, 0)
+        from_src = tl.sum(tl.where(lanes == src, edges, 0), axis=0)
+        direct = ((from_src >> dst) & 1) != 0
+        hop = ((from_src >> lanes) & 1 != 0) & ((edges >> dst) & 1 != 0)
+        mid = tl.where(direct, dst, tl.min(tl.where(hop, lanes, G_PAD), axis=0))
+        first = tl.min(
+            tl.where(placed & (rank == src) & ((holders >> mid) & 1 != 0), rs, 1 << 30), axis=0
+        )
+        second = tl.min(
+            tl.where(placed & (rank == mid) & ((holders >> dst) & 1 != 0), rs, 1 << 30), axis=0
+        )
+        rank = tl.where(found & (rs == first), mid, rank)
+        rank = tl.where(found & (~direct) & (rs == second), dst, rank)
+        load += tl.where(found & (lanes == dst), 1, 0) - tl.where(found & (lanes == src), 1, 0)
+        edges = _rebuild_edges(edges, src, rank, placed, holders, lanes)
+        edges = _rebuild_edges(edges, mid, rank, placed, holders, lanes)
+        edges = _rebuild_edges(edges, dst, rank, placed, holders, lanes)
+        step += 1
+        go = found & (step < moves) & (tl.max(load, axis=0) > bound)
+    return rank
+
+
+@triton.jit
 def _metro_route_kernel(
     out_ptr,
     topk_ids_ptr,
@@ -178,8 +281,10 @@ def _metro_route_kernel(
     num_replicated_ptr,
     num_token_non_padded_ptr,
     n_total,
+    moves,
     TOPK: tl.constexpr,
     HAS_GATE: tl.constexpr,
+    REPAIR: tl.constexpr,
     NUM_LOGICAL: tl.constexpr,
     L_PAD: tl.constexpr,
     NUM_RANKS: tl.constexpr,
@@ -205,14 +310,14 @@ def _metro_route_kernel(
 
     # Fixed load: active experts held by exactly one rank.
     single = tl.load(single_rank_ptr + ls, mask=l_ok, other=-1)
-    load = tl.histogram(single, G_PAD, mask=active & (single >= 0))
+    fixed = tl.histogram(single, G_PAD, mask=active & (single >= 0))
     tl.store(
         chosen_phys_ptr + ls,
         tl.load(default_physical_ptr + ls, mask=l_ok, other=-1),
         mask=l_ok,
     )
     rank = _metro_greedy(
-        load,
+        fixed,
         rep_active,
         rs,
         mask0,
@@ -224,6 +329,11 @@ def _metro_route_kernel(
         WORDS,
     )
     placed = rep_active & (rank >= 0)
+    if REPAIR:
+        num_active = tl.sum(active.to(tl.int32), axis=0)
+        bound = tl.maximum((num_active + NUM_RANKS - 1) // NUM_RANKS, tl.max(fixed, axis=0))
+        load = fixed + tl.histogram(rank, G_PAD, mask=placed)
+        rank = _metro_repair(load, rank, placed, mask0, rs, lanes, bound, moves, G_PAD)
     physical = tl.load(
         rep_phys_ptr + rs * NUM_RANKS + tl.where(placed, rank, 0), mask=placed, other=-1
     )
@@ -260,6 +370,7 @@ def metro_route(
     num_token_non_padded: Tensor | None = None,
     workspace: Tensor | None = None,
     out_dtype: torch.dtype = torch.int64,
+    moves: int = REPAIR_MOVES,
 ) -> Tensor:
     """Map logical TopK ids to the METRO-chosen physical copies.
 
@@ -268,6 +379,8 @@ def metro_route(
     ``num_token_non_padded`` (a one-element int tensor) come back as -1. On
     CUDA the assignment and the mapping run in one launch. Table shapes are
     described in the module docstring; ``L``, ``G`` and ``C`` are read off them.
+    ``moves`` caps the repair steps; 0 keeps the greedy assignment, as does an
+    EP size above :data:`REPAIR_MAX_RANKS`.
     """
 
     num_logical = int(default_physical.numel())
@@ -281,6 +394,8 @@ def metro_route(
         )
     if counts.shape != (num_logical,):
         raise ValueError(f"counts must have shape [{num_logical}], got {tuple(counts.shape)}.")
+    if moves < 0:
+        raise ValueError(f"moves must be non-negative, got {moves}.")
     if workspace is not None:
         numel = metro_workspace_numel(num_logical, num_ranks, capacity)
         if (
@@ -295,7 +410,7 @@ def metro_route(
             )
     if not logical_topk_ids.is_cuda:
         chosen = metro_assign_reference(
-            counts, default_physical, single_rank, rep_logical, rep_phys, num_replicated
+            counts, default_physical, single_rank, rep_logical, rep_phys, num_replicated, moves
         )
         return _route_host(logical_topk_ids, chosen, num_token_non_padded, out_dtype)
 
@@ -322,8 +437,10 @@ def metro_route(
         num_replicated,
         num_token_non_padded if has_gate else num_replicated,
         flat.numel(),
+        moves,
         TOPK=int(logical_topk_ids.shape[-1]) if logical_topk_ids.dim() > 1 else 1,
         HAS_GATE=has_gate,
+        REPAIR=num_ranks <= REPAIR_MAX_RANKS,
         NUM_LOGICAL=num_logical,
         L_PAD=triton.next_power_of_2(num_logical),
         NUM_RANKS=num_ranks,
@@ -351,202 +468,3 @@ def _route_host(
         valid &= rows < int(num_token_non_padded.reshape(-1)[0])
     physical = torch.where(valid, chosen[ids.clamp(0, num_logical - 1)], -1)
     return physical.to(out_dtype)
-
-
-# Bounded repair of the greedy assignment.
-
-_HERE = pathlib.Path(__file__).parent.resolve()
-
-REPAIR_MAX_LOGICAL = 256
-"""Experts tracked in the kernel's 256-bit active / edge masks."""
-
-REPAIR_MAX_RANKS = 32
-"""Ranks addressed by one warp lane each."""
-
-REPAIR_MAX_MOVES = 4096
-"""Largest repair budget the kernel accepts."""
-
-
-def supports_repair(num_logical: int, num_ranks: int) -> bool:
-    """Whether the fused kernel covers this geometry."""
-
-    return 0 < num_logical <= REPAIR_MAX_LOGICAL and 0 < num_ranks <= REPAIR_MAX_RANKS
-
-
-@cache_once
-def _route_module(in_dtype: torch.dtype, out_dtype: torch.dtype, num_ranks: int) -> Module:
-    args = make_cpp_args(in_dtype, out_dtype, num_ranks)
-    return load_jit(
-        "metro_repair_route",
-        *args,
-        cuda_files=["metro.cuh"],
-        cuda_wrappers=[("metro_repair_route", f"metro_repair_route<{args}>")],
-        source_root=_HERE,
-    )
-
-
-def warmup_repair(
-    num_ranks: int,
-    *,
-    in_dtypes: tuple[torch.dtype, ...] = (torch.int32,),
-    out_dtype: torch.dtype = torch.int64,
-) -> None:
-    """Compile and load the repair kernel ahead of the first routed step.
-
-    The module is built with NVCC on first use. Calling this when a placement
-    is committed keeps that compilation out of the first decode step, which an
-    integration may already be capturing into a CUDA graph.
-    """
-
-    for in_dtype in in_dtypes:
-        _route_module(in_dtype, out_dtype, num_ranks)
-
-
-def metro_repair_route(
-    logical_topk_ids: Tensor,
-    *,
-    holder_mask: Tensor,
-    physical_by_rank: Tensor,
-    default_physical: Tensor,
-    counts: Tensor | None = None,
-    num_token_non_padded: Tensor | None = None,
-    moves: int = 32,
-    early_exit: bool = True,
-    out_dtype: torch.dtype = torch.int64,
-    rank_load: Tensor | None = None,
-) -> Tensor:
-    """Map logical TopK ids ``[..., K]`` to physical copies after METRO's bounded repair.
-
-    ``counts`` is the ``[L]`` EP-summed per-logical count (active iff > 0).
-    When it is ``None`` the active set is taken from ``logical_topk_ids``
-    itself, which is only rank-consistent when every rank holds the same
-    EP-global TopK (all-gather MoE). ``num_token_non_padded`` is an optional
-    one-element tensor; rows at or past it, and ids outside ``[0, L)``, come
-    back as -1. ``rank_load`` (``[G]`` int32), if given, receives each rank's
-    number of distinct active experts after routing. One launch on the current
-    stream; no host synchronization, so it is CUDA-graph safe. CPU routing
-    uses the reference assignment and requires explicit global ``counts``.
-    """
-
-    num_logical, num_ranks = physical_by_rank.shape
-    if not supports_repair(num_logical, num_ranks):
-        raise ValueError(
-            f"METRO bounded repair supports <= {REPAIR_MAX_LOGICAL} experts and <= {REPAIR_MAX_RANKS} ranks; "
-            f"got {num_logical} and {num_ranks}."
-        )
-    if logical_topk_ids.dtype not in (torch.int32, torch.int64):
-        raise TypeError(f"logical_topk_ids must be int32 or int64, got {logical_topk_ids.dtype}.")
-    if out_dtype not in (torch.int32, torch.int64):
-        raise TypeError(f"out_dtype must be int32 or int64, got {out_dtype}.")
-    if not 0 <= moves <= REPAIR_MAX_MOVES:
-        raise ValueError(f"moves must be in [0, {REPAIR_MAX_MOVES}], got {moves}.")
-    # Rows are the leading dimensions and TopK the last, as in ``metro_route``,
-    # so ``num_token_non_padded`` counts the same rows on both paths.
-    if logical_topk_ids.dim() >= 2:
-        ids = logical_topk_ids.reshape(-1, logical_topk_ids.shape[-1])
-    else:
-        ids = logical_topk_ids.reshape(-1, 1)
-    ids = ids.contiguous()
-    device = ids.device
-    if counts is None:
-        counts_arg = torch.empty(0, dtype=torch.float32, device=device)
-    else:
-        if counts.shape != (num_logical,):
-            raise ValueError(f"counts must have shape [{num_logical}], got {tuple(counts.shape)}.")
-        counts_arg = counts if counts.dtype == torch.float32 else counts.to(torch.float32)
-        counts_arg = counts_arg.contiguous()
-    if num_token_non_padded is None:
-        gate = torch.empty(0, dtype=torch.int32, device=device)
-    else:
-        gate = num_token_non_padded.reshape(-1)[:1]
-        gate = gate if gate.dtype == torch.int32 else gate.to(torch.int32)
-    if not ids.is_cuda:
-        if counts is None:
-            raise ValueError("CPU METRO repair routing requires global counts.")
-        load, owner = metro_repair_assign_reference(
-            counts_arg > 0, physical_by_rank, moves=moves, early_exit=early_exit
-        )
-        chosen = default_physical.cpu().long().clone()
-        active = owner >= 0
-        chosen[active] = physical_by_rank.cpu()[active, owner[active].long()].long()
-        if rank_load is not None:
-            rank_load.copy_(load)
-        return _route_host(logical_topk_ids, chosen, num_token_non_padded, out_dtype)
-    if rank_load is None:
-        rank_load = torch.empty(num_ranks, dtype=torch.int32, device=device)
-    out = torch.empty(ids.shape, dtype=out_dtype, device=device)
-    _route_module(ids.dtype, out_dtype, num_ranks).metro_repair_route(
-        ids,
-        out,
-        counts_arg,
-        gate,
-        holder_mask,
-        physical_by_rank,
-        default_physical,
-        rank_load,
-        int(moves),
-        bool(early_exit),
-    )
-    return out.view(logical_topk_ids.shape)
-
-
-def metro_repair_assign_reference(
-    active: Tensor, physical_by_rank: Tensor, *, moves: int = 32, early_exit: bool = False
-) -> tuple[Tensor, Tensor]:
-    """Host oracle: ``([G] load, [L] owner rank or -1)`` for a ``[L]`` bool active set.
-
-    Starts from METRO's greedy (same order and tie-break as
-    ``metro_assign_reference``) and applies the repair moves in the kernel's
-    order. ``early_exit=False`` runs every improving move up to ``moves``.
-    """
-
-    ranks = int(physical_by_rank.shape[1])
-    act = [bool(x) for x in active.detach().cpu().tolist()]
-    holders = [
-        [g for g, p in enumerate(row) if p >= 0] for row in physical_by_rank.detach().cpu().tolist()
-    ]
-    owner = [-1] * len(act)
-    load = [0] * ranks
-    for e, live in enumerate(act):
-        if live and len(holders[e]) == 1:
-            owner[e] = holders[e][0]
-            load[owner[e]] += 1
-    forced = max(load) if load else 0
-    for e, live in enumerate(act):
-        if live and owner[e] < 0:
-            owner[e] = min(holders[e], key=lambda g: (load[g], g))
-            load[owner[e]] += 1
-    lower_bound = max(-(-sum(act) // ranks), forced)
-    for _ in range(moves):
-        if early_exit and max(load) <= lower_bound:
-            break
-        edge: dict[tuple[int, int], int] = {}
-        for e, live in enumerate(act):
-            if live:
-                for dst in holders[e]:
-                    if dst != owner[e]:
-                        edge.setdefault((owner[e], dst), e)
-        paths = []
-        for src in range(ranks):
-            for dst in range(ranks):
-                if load[src] - load[dst] < 2:
-                    continue
-                mid = ranks if (src, dst) in edge else -1
-                if mid < 0:
-                    mid = next(
-                        (m for m in range(ranks) if (src, m) in edge and (m, dst) in edge), -1
-                    )
-                if mid >= 0:
-                    paths.append((-load[src], load[dst], src, dst, mid))
-        if not paths:
-            break
-        _, _, src, dst, mid = min(paths)
-        if mid == ranks:
-            owner[edge[src, dst]] = dst
-        else:
-            first, second = edge[src, mid], edge[mid, dst]
-            owner[first] = mid
-            owner[second] = dst
-        load[src] -= 1
-        load[dst] += 1
-    return torch.tensor(load, dtype=torch.int32), torch.tensor(owner, dtype=torch.int32)

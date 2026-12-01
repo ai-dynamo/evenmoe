@@ -9,17 +9,8 @@ uses the EP-wide active set of each layer to send every active replicated
 expert to exactly one rank, choosing ranks greedily so the per-rank count of
 active experts stays even. Every rank derives the same choice from the same
 all-reduced count and the same tables, so no further coordination is needed.
-The implementation follows the greedy assignment with at most 32 bounded
-repair steps, stopping at a lower bound on the busiest rank's active experts.
-The repair kernel covers up to 256 experts and 32 ranks; other geometries use
-the greedy kernel, and the router logs a warning once when that happens.
-Both are internal implementations of the same policy.
-
-Frameworks build the router from the environment: ``EVENMOE_METRO_MOVES``
-sets the repair budget (``0`` selects the original greedy path for comparison
-or rollback) and ``EVENMOE_METRO_EARLY_EXIT=0`` disables the lower-bound early
-exit. Direct callers can pass ``moves`` and ``early_exit`` to
-:class:`MetroL2Router` or as policy metadata.
+A bounded repair then moves experts off the busiest rank where the greedy left
+it above a lower bound. See :mod:`evenmoe.kernels.ops.metro` for the algorithm.
 
 The tables come from the physical-to-logical map, which is the same on every
 EP rank. A framework may narrow ``logical_to_physical_candidates`` to the
@@ -33,8 +24,6 @@ replica map.
 
 from __future__ import annotations
 
-import logging
-import os
 from dataclasses import dataclass
 
 import torch
@@ -52,24 +41,14 @@ from evenmoe.core.types import (
 )
 from evenmoe.kernels.ops.metro import (
     MAX_RANKS,
-    REPAIR_MAX_LOGICAL,
-    REPAIR_MAX_MOVES,
-    REPAIR_MAX_RANKS,
+    REPAIR_MOVES,
     metro_mask_words,
-    metro_repair_route,
     metro_route,
     metro_workspace,
-    supports_repair,
-    warmup_repair,
 )
 from evenmoe.policies.l2.replica import route_static_replicas
 
 _STATIC_STAGES = frozenset({RoutingStage.PREFILL, RoutingStage.MIXED})
-DEFAULT_MOVES = 32
-MOVES_ENV = "EVENMOE_METRO_MOVES"
-EARLY_EXIT_ENV = "EVENMOE_METRO_EARLY_EXIT"
-
-logger = logging.getLogger(__name__)
 
 
 @dataclass(frozen=True)
@@ -90,9 +69,6 @@ class MetroTables:
     rep_mask: Tensor
     rep_phys: Tensor
     num_replicated: Tensor
-    # Empty for geometries handled by the greedy kernel only.
-    physical_by_rank: Tensor
-    holder_mask: Tensor
 
     def operands(self) -> dict[str, Tensor]:
         """The keyword tables :func:`metro_route` takes."""
@@ -106,15 +82,8 @@ class MetroTables:
             "num_replicated": self.num_replicated,
         }
 
-    def repair_operands(self) -> dict[str, Tensor]:
-        return {
-            "holder_mask": self.holder_mask,
-            "physical_by_rank": self.physical_by_rank,
-            "default_physical": self.default_physical,
-        }
-
     def tensors(self) -> tuple[Tensor, ...]:
-        return (*self.operands().values(), self.physical_by_rank, self.holder_mask)
+        return tuple(self.operands().values())
 
 
 def metro_capacity(num_logical: int, num_physical: int) -> int:
@@ -180,7 +149,6 @@ def build_metro_tables(
     rep_logical[:count] = replicated.to(torch.int32)
     rep_mask[:count] = rank_mask[replicated]
     rep_phys[:count] = physical_by_rank[replicated].to(torch.int32)
-    repair = supports_repair(num_logical, num_ranks)
     return MetroTables(
         num_logical=num_logical,
         num_ranks=num_ranks,
@@ -191,10 +159,6 @@ def build_metro_tables(
         rep_mask=rep_mask,
         rep_phys=rep_phys,
         num_replicated=torch.tensor([count], dtype=torch.int32, device=device),
-        physical_by_rank=(
-            physical_by_rank.to(torch.int32) if repair else rep_phys.new_empty((0, 0))
-        ),
-        holder_mask=rank_mask[:, 0].contiguous() if repair else rep_mask.new_empty(0),
     )
 
 
@@ -202,9 +166,6 @@ def build_metro_tables(
 class _MetroLayerState:
     tables: MetroTables
     workspace: Tensor
-    # ``[G]`` int32 per-rank active-expert count after repair; empty when the
-    # geometry is routed by the greedy kernel only.
-    rank_load: Tensor
     has_redundancy: bool
 
 
@@ -227,29 +188,17 @@ class MetroL2Router(TokenRouter):
 
     phase = RoutingPhase.PHYSICAL_ROUTING
 
-    def __init__(
-        self,
-        *,
-        num_gpus: int,
-        moves: int = DEFAULT_MOVES,
-        early_exit: bool = True,
-        out_dtype: torch.dtype | None = torch.int64,
-    ):
+    def __init__(self, *, num_gpus: int, out_dtype: torch.dtype | None = torch.int64):
         if num_gpus <= 0:
             raise ValueError("MetroL2Router.num_gpus must be positive.")
-        _check_moves(moves, "MetroL2Router.moves")
         self.num_gpus = num_gpus
-        self.moves = moves
-        self.early_exit = early_exit
         self.out_dtype = out_dtype
         self._layer_state: dict[int, _MetroLayerState] = {}
-        self._warned_greedy_fallback = False
 
     def prepare_layer(self, snapshot: PlacementSnapshot) -> None:
         """Install the tables of a newly committed placement for one layer."""
 
         state = self._build_state(snapshot)
-        self._warmup(state)
         current = self._layer_state.get(snapshot.layer_id)
         if current is not None and _same_layout(current.tables, state.tables):
             for dst, src in zip(current.tables.tensors(), state.tables.tensors()):
@@ -316,36 +265,20 @@ class MetroL2Router(TokenRouter):
             )
         if not isinstance(counts, Tensor):
             raise TypeError("MetroL2Router requires a torch.Tensor global_logical_count.")
-        moves = int(policy.metadata.get("moves", self.moves))
-        _check_moves(moves, "METRO moves")
-        early_exit = bool(policy.metadata.get("early_exit", self.early_exit))
         token_count = request.token_count
-        gate = token_count if isinstance(token_count, Tensor) else None
-        if moves == 0 or state.tables.physical_by_rank.numel() == 0:
-            physical = metro_route(
-                topk_ids,
-                counts,
-                **state.tables.operands(),
-                num_token_non_padded=gate,
-                workspace=state.workspace,
-                out_dtype=out_dtype,
-            )
-            moves = 0
-        else:
-            physical = metro_repair_route(
-                topk_ids,
-                **state.tables.repair_operands(),
-                counts=counts,
-                num_token_non_padded=gate,
-                moves=moves,
-                early_exit=early_exit,
-                out_dtype=out_dtype,
-                rank_load=state.rank_load,
-            )
+        physical = metro_route(
+            topk_ids,
+            counts,
+            **state.tables.operands(),
+            num_token_non_padded=token_count if isinstance(token_count, Tensor) else None,
+            workspace=state.workspace,
+            out_dtype=out_dtype,
+            moves=REPAIR_MOVES,
+        )
         return RoutingDecision(
             routed_physical_topk_ids=physical,
             topk_weights=request.topk_weights,
-            metadata={"policy": policy.name, "metro_assignment": True, "repair_moves": moves},
+            metadata={"policy": policy.name, "metro_assignment": True},
         )
 
     def _state(self, layer_id: int, placement: PlacementSnapshot) -> _MetroLayerState:
@@ -370,37 +303,13 @@ class MetroL2Router(TokenRouter):
             )
         _check_candidates(snapshot, p2l)
         tables = build_metro_tables(p2l, snapshot.num_logical_experts, snapshot.ep_size)
-        has_redundancy = int(tables.num_replicated.item()) > 0
-        repair = tables.physical_by_rank.numel() > 0
-        if has_redundancy and not repair and self.moves > 0 and not self._warned_greedy_fallback:
-            self._warned_greedy_fallback = True
-            logger.warning(
-                "METRO bounded repair supports up to %d logical experts and %d EP ranks; "
-                "this placement has %d experts on %d ranks, so METRO uses its greedy "
-                "assignment without repair.",
-                REPAIR_MAX_LOGICAL,
-                REPAIR_MAX_RANKS,
-                tables.num_logical,
-                tables.num_ranks,
-            )
         return _MetroLayerState(
             tables=tables,
             workspace=metro_workspace(
                 tables.num_logical, tables.num_ranks, tables.capacity, p2l.device
             ),
-            rank_load=torch.empty(
-                tables.num_ranks if repair else 0, dtype=torch.int32, device=p2l.device
-            ),
-            has_redundancy=has_redundancy,
+            has_redundancy=int(tables.num_replicated.item()) > 0,
         )
-
-    def _warmup(self, state: _MetroLayerState) -> None:
-        """Build the repair kernel when a placement is committed, not on the first step."""
-
-        by_rank = state.tables.physical_by_rank
-        if self.moves > 0 and state.has_redundancy and by_rank.numel() > 0 and by_rank.is_cuda:
-            with torch.cuda.device(by_rank.device):
-                warmup_repair(state.tables.num_ranks, out_dtype=self.out_dtype or torch.int32)
 
 
 def _check_candidates(snapshot: PlacementSnapshot, p2l: Tensor) -> None:
@@ -432,34 +341,6 @@ def _check_candidates(snapshot: PlacementSnapshot, p2l: Tensor) -> None:
         )
 
 
-def _check_moves(moves: int, what: str) -> None:
-    if not 0 <= moves <= REPAIR_MAX_MOVES:
-        raise ValueError(f"{what} must be in [0, {REPAIR_MAX_MOVES}], got {moves}.")
-
-
-def _moves_from_env() -> int:
-    raw = os.environ.get(MOVES_ENV, "").strip()
-    if not raw:
-        return DEFAULT_MOVES
-    try:
-        moves = int(raw)
-    except ValueError:
-        raise ValueError(f"{MOVES_ENV} must be an integer, got {raw!r}.") from None
-    _check_moves(moves, MOVES_ENV)
-    return moves
-
-
-def _early_exit_from_env() -> bool:
-    raw = os.environ.get(EARLY_EXIT_ENV, "").strip().lower()
-    if not raw:
-        return True
-    if raw in ("1", "true", "yes", "on"):
-        return True
-    if raw in ("0", "false", "no", "off"):
-        return False
-    raise ValueError(f"{EARLY_EXIT_ENV} must be 0 or 1, got {raw!r}.")
-
-
 def _same_layout(left: MetroTables, right: MetroTables) -> bool:
     return all(
         a.shape == b.shape and a.dtype == b.dtype and a.device == b.device
@@ -468,9 +349,7 @@ def _same_layout(left: MetroTables, right: MetroTables) -> bool:
 
 
 def _build_router(context: RouterBuildContext) -> MetroL2Router:
-    return MetroL2Router(
-        num_gpus=context.ep_size, moves=_moves_from_env(), early_exit=_early_exit_from_env()
-    )
+    return MetroL2Router(num_gpus=context.ep_size)
 
 
 ROUTING_POLICY = RoutingPolicySpec(
