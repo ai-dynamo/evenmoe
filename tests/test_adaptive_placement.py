@@ -81,6 +81,53 @@ def adaptive_plan(counts, current=None, **kw):
     )
 
 
+GATE_OFF = {"update_cost_rows": 0.0, "slot_cost_rows": 0.0}
+DRIFTED = [0, 3, 4]
+
+
+def adaptive_request(counts, current=None, topology=TOPOLOGY) -> PlacementRequest:
+    return PlacementRequest(
+        stats=PlacementStats(logical_count=counts),
+        topology=topology,
+        policy=PlacementPolicyConfig(name="adaptive"),
+        current=current,
+    )
+
+
+def planner_for_tests(**kw) -> AdaptivePlacementPlanner:
+    kw.setdefault("min_rows_per_slot", 0.0)
+    return AdaptivePlacementPlanner(**kw)
+
+
+def run_checks(planner, committed, windows):
+    """Feed the windows to one planner in order, committing every plan."""
+    plans = []
+    for window in windows:
+        plan = planner.plan(adaptive_request(window, snapshots(committed)))
+        committed = plan.physical_to_logical_map
+        plans.append(plan)
+    return plans
+
+
+def recorded_and_drifted():
+    """The recorded traffic, its EPLB placement, and traffic whose layers 0, 3, 4 drifted."""
+    recorded = skewed_counts(0, [1, 2])
+    drifted = recorded.clone()
+    drifted[:, DRIFTED] = skewed_counts(3, [9, 10, 11])[:, DRIFTED]
+    return recorded, eplb_plan(recorded).physical_to_logical_map, drifted
+
+
+def same_rank_groups(a: torch.Tensor, b: torch.Tensor) -> bool:
+    """Whether two placements of a layer put the same expert multisets on their ranks."""
+    return sorted(map(sorted, map(Counter.elements, rank_groups(a)))) == sorted(
+        map(sorted, map(Counter.elements, rank_groups(b)))
+    )
+
+
+def moves(plans) -> list[tuple[int, ...]]:
+    return [plan.metadata["replanned_layers"] for plan in plans]
+
+
 def rank_groups(p2l_layer: torch.Tensor) -> list[Counter]:
     rows = p2l_layer.tolist()
     return [Counter(rows[r * LOCAL : (r + 1) * LOCAL]) for r in range(EP)]
@@ -96,45 +143,49 @@ def test_layers_whose_traffic_still_fits_never_move():
     recorded = skewed_counts(0, [1, 2])
     first = eplb_plan(recorded)
     committed = first.physical_to_logical_map
-    # same traffic mix at another volume: a fresh plan cannot do better
-    plan = adaptive_plan(
-        recorded * 3,
-        snapshots(committed, first.logical_to_all_physical_map),
-        threshold=1.08,
-        min_gain=0.03,
-    )
-    assert plan.metadata["replanned_layers"] == ()
-    assert plan.metadata["moved_slots"] == 0
+    # the same traffic mix at other volumes, for long enough to use the history too
+    windows = [recorded * k for k in (1, 3, 2, 5, 1, 4, 2, 3)]
+    planner = planner_for_tests(**GATE_OFF)
+    plans = []
+    current = snapshots(committed, first.logical_to_all_physical_map)
+    for window in windows:
+        plans.append(planner.plan(adaptive_request(window, current)))
+    assert moves(plans) == [()] * len(windows)
+    assert all(plan.metadata["moved_slots"] == 0 for plan in plans)
+    plan = plans[-1]
     assert torch.equal(plan.physical_to_logical_map, committed)
     # kept layers keep the committed replica lists, order included
-    committed_l2p = eplb_plan(recorded).logical_to_all_physical_map
+    committed_l2p = first.logical_to_all_physical_map
     width = committed_l2p.shape[-1]
     assert torch.equal(plan.logical_to_all_physical_map[..., :width], committed_l2p)
     assert bool((plan.logical_to_all_physical_map[..., width:] == -1).all())
 
 
-def test_only_drifted_layers_are_replanned_and_end_up_balanced():
-    recorded = skewed_counts(0, [1, 2])
-    committed = eplb_plan(recorded).physical_to_logical_map
-    window = recorded.clone()
-    drifted = [0, 3, 4]
-    window[:, drifted] = skewed_counts(3, [9, 10, 11])[:, drifted]
-    plan = adaptive_plan(window, snapshots(committed), threshold=1.08, min_gain=0.03)
-    assert set(plan.metadata["replanned_layers"]) == set(drifted)
+def test_a_lasting_drift_moves_the_drifted_layers_once_from_the_second_window():
+    recorded, committed, drifted = recorded_and_drifted()
+    again = recorded.clone()  # the same drift, other samples
+    again[:, DRIFTED] = skewed_counts(4, [9, 10, 11])[:, DRIFTED]
+    planner = planner_for_tests(**GATE_OFF)
+    windows = [recorded * 2, recorded * 3, drifted, again, again * 3, again * 2]
+    plans = run_checks(planner, committed, windows)
+    # the first drifted window only arms the fast path; the second confirms it
+    assert moves(plans) == [(), (), (), tuple(DRIFTED), (), ()]
+    plan = plans[3]
+    assert plan.metadata["fast_layers"] == tuple(DRIFTED)
     out = plan.physical_to_logical_map
-    for layer in set(range(LAYERS)) - set(drifted):
+    for layer in set(range(LAYERS)) - set(DRIFTED):
         assert torch.equal(out[layer], committed[layer])
-    total = window.sum(0)
-    fresh = eplb_plan(window).physical_to_logical_map
-    before = rank_imbalance(committed, total, EP)
-    after = rank_imbalance(out, total, EP)
-    for layer in drifted:
-        assert after[layer] < before[layer] - 0.03
-        # relabelling keeps the fresh plan's rank groups, only on other ranks
-        assert sorted(map(sorted, map(Counter.elements, rank_groups(out[layer])))) == sorted(
-            map(sorted, map(Counter.elements, rank_groups(fresh[layer])))
-        )
-        assert torch.isclose(after[layer], rank_imbalance(fresh, total, EP)[layer])
+    window = windows[3].sum(0)
+    fresh = eplb_plan(windows[3]).physical_to_logical_map
+    before = rank_imbalance(committed, window, EP)
+    after = rank_imbalance(out, window, EP)
+    for layer in DRIFTED:
+        assert after[layer] < before[layer] - 0.05
+        # the re-plan is fitted on this window, relabelled: the fresh plan's rank groups
+        assert same_rank_groups(out[layer], fresh[layer])
+        assert not same_rank_groups(out[layer], eplb_plan(drifted).physical_to_logical_map[layer])
+        assert torch.isclose(after[layer], rank_imbalance(fresh, window, EP)[layer])
+    assert plan.metadata["imbalance_after"] == after.tolist()
     # maps agree with the placement and every logical expert keeps a replica
     l2p, count = plan.logical_to_all_physical_map, plan.logical_to_physical_count
     assert torch.equal(count.sum(-1), torch.full((LAYERS,), PHYSICAL))
@@ -144,6 +195,170 @@ def test_only_drifted_layers_are_replanned_and_end_up_balanced():
             phys = [p for p in l2p[layer, logical].tolist() if p >= 0]
             assert len(phys) == int(count[layer, logical])
             assert all(int(out[layer, p]) == logical for p in phys)
+
+
+def test_a_fast_replan_restarts_the_layer_statistics_from_its_window():
+    recorded, committed, drifted = recorded_and_drifted()
+    planner = planner_for_tests(**GATE_OFF)
+    run_checks(planner, committed, [recorded, recorded * 2, drifted, drifted * 2])
+    # the windows before the re-plan no longer count for the re-planned layers
+    older, current = list(planner._recent)[:-1], planner._recent[-1]
+    for window in older:
+        assert bool((window[DRIFTED] == 0).all())
+        assert bool((window[[1, 2, 5]] > 0).all())
+    assert torch.equal(current, (drifted * 2).to(torch.float64).sum(0))
+
+
+def test_a_burst_that_fills_one_window_moves_nothing():
+    recorded, committed, drifted = recorded_and_drifted()
+    planner = planner_for_tests(**GATE_OFF)
+    windows = [recorded * 2, recorded * 3, drifted * 2] + [recorded * k for k in (2, 3, 1, 2, 3)]
+    assert moves(run_checks(planner, committed, windows)) == [()] * len(windows)
+
+
+def test_a_drift_below_the_fast_path_is_caught_by_the_slow_path():
+    recorded, committed, _ = recorded_and_drifted()
+    windows = []
+    for i in range(6):  # the same drift, other samples every window
+        window = recorded.clone()
+        window[:, DRIFTED] = skewed_counts(20 + i, [9, 10, 11])[:, DRIFTED]
+        windows.append(window)
+    planner = planner_for_tests(drift_threshold=100.0, **GATE_OFF)
+    plans = run_checks(planner, committed, windows)
+    # it needs the recent windows plus an older one to fit on
+    assert moves(plans) == [(), (), (), (), tuple(DRIFTED), ()]
+    assert plans[4].metadata["fast_layers"] == ()
+    window = windows[4].sum(0)
+    before = rank_imbalance(committed, window, EP)
+    out = plans[4].physical_to_logical_map
+    after = rank_imbalance(out, window, EP)
+    assert bool((after[DRIFTED] < before[DRIFTED] - 0.03).all())
+    # the re-plan is fitted on every window so far, not only the older ones
+    everything = eplb_plan(torch.cat(windows[:5])).physical_to_logical_map
+    older = eplb_plan(windows[0]).physical_to_logical_map
+    for layer in DRIFTED:
+        assert same_rank_groups(out[layer], everything[layer])
+        assert not same_rank_groups(out[layer], older[layer])
+
+
+def test_windows_older_than_the_recent_ones_decay_with_the_half_life():
+    recorded, committed, _ = recorded_and_drifted()
+    planner = planner_for_tests(recent_checks=1, half_life_checks=1.0, **GATE_OFF)
+    run_checks(planner, committed, [recorded, recorded * 2, recorded * 3])
+    # one recent window (x3); the older ones (x1, x2) halve every check
+    expected = (0.5 * recorded + 2 * recorded).to(torch.float64).sum(0)
+    assert torch.allclose(planner._history, expected)
+
+
+def test_the_fast_path_needs_the_drift_in_both_windows():
+    recorded, committed, drifted = recorded_and_drifted()
+    # the previous window holds a little of the new traffic: a plan fitted on it
+    # would already help layer 0, but it was not over the drift threshold yet
+    mild = 0.9 * recorded + 0.1 * drifted
+    planner = planner_for_tests(drift_threshold=1.5, **GATE_OFF)
+    plans = run_checks(planner, committed, [recorded, mild, drifted, drifted * 2])
+    assert moves(plans) == [(), (), (), (0, 4)]
+    assert plans[3].metadata["fast_layers"] == (0, 4)
+
+
+def test_the_fast_path_judges_a_plan_on_the_window_after_the_one_it_was_fitted_on():
+    recorded, committed, drifted = recorded_and_drifted()
+    # two different bursts in a row, both over the drift threshold
+    other = recorded.clone()
+    other[:, DRIFTED] = skewed_counts(5, [4, 6, 13])[:, DRIFTED]
+    plans = run_checks(planner_for_tests(**GATE_OFF), committed, [recorded, drifted, other])
+    window = other.sum(0)
+    before = rank_imbalance(committed, window, EP)
+    assert bool((rank_imbalance(committed, drifted.sum(0), EP)[DRIFTED] > 1.1).all())
+    assert bool((before[DRIFTED] > 1.1).all())
+    held_up = before - rank_imbalance(eplb_plan(drifted).physical_to_logical_map, window, EP)
+    expected = tuple(layer for layer in DRIFTED if held_up[layer] >= 0.05)
+    assert moves(plans) == [(), (), expected]
+    # judged on the window it was fitted on, every plan would have looked worth it
+    in_window = before - rank_imbalance(eplb_plan(other).physical_to_logical_map, window, EP)
+    assert len(expected) < len(DRIFTED)
+    assert bool((in_window[DRIFTED] >= 0.05).all())
+
+
+def test_threshold_and_min_gain_gate_the_slow_path():
+    _, committed, drifted = recorded_and_drifted()
+    windows = [drifted * k for k in (1, 2, 3, 1, 2, 3)]
+    for kw in ({"threshold": 100.0}, {"min_gain": 100.0}):
+        planner = planner_for_tests(drift_threshold=100.0, **kw, **GATE_OFF)
+        assert moves(run_checks(planner, committed, windows)) == [()] * len(windows)
+
+
+def test_drift_threshold_and_fast_gain_gate_the_fast_path():
+    recorded, committed, drifted = recorded_and_drifted()
+    windows = [recorded, drifted, drifted * 2]
+    for kw in ({"drift_threshold": 100.0}, {"fast_gain": 100.0}):
+        assert moves(run_checks(planner_for_tests(**kw, **GATE_OFF), committed, windows)) == [
+            (),
+            (),
+            (),
+        ]
+
+
+def test_the_cost_gate_waits_until_a_move_pays_for_the_update(monkeypatch):
+    recorded, committed, drifted = recorded_and_drifted()
+    windows = [recorded, drifted, drifted * 2]
+    # a few thousand rows per window: worth less than one update at the defaults
+    plans = run_checks(planner_for_tests(), committed, windows)
+    assert moves(plans) == [(), (), ()]
+    meta = plans[2].metadata
+    assert meta["proposed_layers"] == tuple(DRIFTED)
+    assert 0.0 < meta["worth_rows"] < AdaptivePlacementPlanner().tunables().update_cost_rows
+    # the same mix at production volume pays for it: the layers move together
+    plans = run_checks(planner_for_tests(), committed, [w * 1e4 for w in windows])
+    assert moves(plans) == [(), (), tuple(DRIFTED)]
+    assert plans[2].metadata["worth_rows"] > 3.6e5
+    # a layer that does not pay for its own slots stays, whatever the update costs
+    plans = run_checks(
+        planner_for_tests(update_cost_rows=0.0, slot_cost_rows=1e12), committed, windows
+    )
+    assert moves(plans) == [(), (), ()]
+    assert plans[2].metadata["proposed_layers"] == tuple(DRIFTED)
+    # the environment sets the costs when the constructor does not
+    monkeypatch.setenv("EVENMOE_ADAPTIVE_UPDATE_COST_ROWS", "0")
+    monkeypatch.setenv("EVENMOE_ADAPTIVE_SLOT_COST_ROWS", "0")
+    assert moves(run_checks(planner_for_tests(), committed, windows))[-1] == tuple(DRIFTED)
+
+
+def test_every_rank_planning_the_same_windows_decides_the_same():
+    recorded, committed, drifted = recorded_and_drifted()
+    gen = torch.Generator().manual_seed(7)
+    windows = []
+    for i in range(12):
+        base = drifted if i >= 5 else recorded
+        windows.append(base * torch.empty_like(base).uniform_(0.5, 1.5, generator=gen))
+    a = run_checks(planner_for_tests(**GATE_OFF), committed, windows)
+    b = run_checks(planner_for_tests(**GATE_OFF), committed, windows)
+    assert any(moves(a))
+    for x, y in zip(a, b):
+        assert torch.equal(x.physical_to_logical_map, y.physical_to_logical_map)
+        assert torch.equal(x.logical_to_all_physical_map, y.logical_to_all_physical_map)
+
+
+def test_a_fallback_for_the_whole_model_restarts_the_history():
+    _, committed, drifted = recorded_and_drifted()
+    current = snapshots(committed)
+    # one drifted window arms the fast path ...
+    planner = planner_for_tests(**GATE_OFF)
+    planner.plan(adaptive_request(drifted, current))
+    # ... a request without the committed placement plans every layer and forgets it
+    planner.plan(adaptive_request(drifted))
+    assert planner.plan(adaptive_request(drifted * 2, current)).metadata["replanned_layers"] == ()
+    assert planner.plan(adaptive_request(drifted, current)).metadata["replanned_layers"] == tuple(
+        DRIFTED
+    )
+    # a request for other layers leaves the model's history alone
+    planner = planner_for_tests(**GATE_OFF)
+    planner.plan(adaptive_request(drifted, current))
+    one_layer = planner.plan(adaptive_request(drifted[:, 2:3, :], current))
+    assert one_layer.metadata["adaptive"] == "committed placement covers other layers"
+    assert planner.plan(adaptive_request(drifted * 2, current)).metadata[
+        "replanned_layers"
+    ] == tuple(DRIFTED)
 
 
 def test_relabelling_a_permuted_copy_moves_nothing():
@@ -163,16 +378,6 @@ def test_relabelling_moves_at_most_what_the_rank_groups_differ_by():
     naive = sum(a != b for a, b in zip(fresh, committed))
     assert moved <= naive
     assert sorted(Counter(out).items()) == sorted(Counter(fresh).items())
-
-
-def test_threshold_and_gain_gate_the_move():
-    recorded = skewed_counts(0, [1, 2])
-    committed = eplb_plan(recorded).physical_to_logical_map
-    window = skewed_counts(3, [9, 10, 11])
-    loose = adaptive_plan(window, snapshots(committed), threshold=1.0, min_gain=0.0)
-    strict = adaptive_plan(window, snapshots(committed), threshold=100.0, min_gain=0.0)
-    assert len(loose.metadata["replanned_layers"]) > 0
-    assert strict.metadata["replanned_layers"] == ()
 
 
 def _sglang_context(live, eplb_algorithm="adaptive"):
@@ -237,43 +442,19 @@ def test_sglang_adapter_hands_the_committed_placement_to_adaptive_only():
 
 
 def test_windows_too_small_to_judge_move_nothing():
-    recorded = skewed_counts(0, [1, 2])
-    committed = eplb_plan(recorded).physical_to_logical_map
-    drifted = skewed_counts(3, [9, 10, 11])
-    rows = drifted.sum(0).sum(-1)  # rows per layer in the window
+    recorded, committed, drifted = recorded_and_drifted()
+    windows = [recorded, drifted, drifted * 2]
+    rows = windows[-1].sum(0).sum(-1)  # rows per layer in the deciding window
     per_slot = float(rows.min()) / PHYSICAL
-    judged = adaptive_plan(drifted, snapshots(committed), min_rows_per_slot=per_slot * 0.5)
-    skipped = adaptive_plan(drifted, snapshots(committed), min_rows_per_slot=per_slot * 1e3)
-    assert len(judged.metadata["replanned_layers"]) > 0
-    assert skipped.metadata["replanned_layers"] == ()
-    assert torch.equal(skipped.physical_to_logical_map, committed)
-
-
-def test_held_out_gain_separates_drift_from_noise():
-    from evenmoe.policies.l1.adaptive import held_out_gain
-
-    gen = torch.Generator().manual_seed(11)
-    recorded = skewed_counts(0, [1, 2], samples=8)
-    committed = eplb_plan(recorded).physical_to_logical_map
-
-    def plan_fn(count):
-        p = eplb_plan(count)
-        return p.physical_to_logical_map, p.logical_to_all_physical_map, p.logical_to_physical_count
-
-    # noise: every sample re-draws which experts are hot, the mix averages to the recorded one
-    noisy = recorded.clone()
-    for i in range(noisy.shape[0]):
-        hot = torch.randperm(LOGICAL, generator=gen)[:2]
-        noisy[i, :, hot] *= 3
-    drifted = skewed_counts(4, [9, 10, 11], samples=8)
-    in_window_noise = rank_imbalance(committed, noisy.sum(0), EP) - rank_imbalance(
-        eplb_plan(noisy).physical_to_logical_map, noisy.sum(0), EP
+    judged = run_checks(
+        planner_for_tests(min_rows_per_slot=per_slot * 0.5, **GATE_OFF), committed, windows
     )
-    g_noise = held_out_gain(noisy, committed, plan_fn, EP, fallback=in_window_noise)
-    g_drift = held_out_gain(drifted, committed, plan_fn, EP, fallback=in_window_noise)
-    assert float(g_drift.min()) > 0.05
-    assert float(g_noise.mean()) < float(in_window_noise.mean())
-    assert float(g_noise.mean()) < float(g_drift.mean()) / 3
+    skipped = run_checks(
+        planner_for_tests(min_rows_per_slot=per_slot * 1e3, **GATE_OFF), committed, windows
+    )
+    assert moves(judged)[-1] == tuple(DRIFTED)
+    assert moves(skipped) == [(), (), ()]
+    assert torch.equal(skipped[-1].physical_to_logical_map, committed)
 
 
 def test_sglang_adapter_reads_the_committed_placement_from_host_copies():
@@ -370,20 +551,43 @@ def test_inactive_ep_ranks_fall_back_to_plain_eplb_for_every_layer():
 
 def test_tunables_are_validated():
     counts = skewed_counts(0, [1, 2])
-    for kw in ({"threshold": 0.9}, {"min_gain": -0.1}, {"min_rows_per_slot": -1.0}):
+    for kw in (
+        {"threshold": 0.9},
+        {"drift_threshold": 0.5},
+        {"min_gain": -0.1},
+        {"fast_gain": -0.1},
+        {"recent_checks": 0},
+        {"half_life_checks": 0.0},
+        {"horizon_checks": -1.0},
+        {"update_cost_rows": -1.0},
+        {"slot_cost_rows": -1.0},
+        {"min_rows_per_slot": -1.0},
+    ):
         with pytest.raises(ValueError, match="Adaptive placement needs"):
             adaptive_plan(counts, **kw)
 
 
+def test_tunables_come_from_the_constructor_else_the_environment(monkeypatch):
+    defaults = AdaptivePlacementPlanner().tunables()
+    assert (defaults.threshold, defaults.drift_threshold, defaults.recent_checks) == (1.05, 1.1, 4)
+    assert (defaults.update_cost_rows, defaults.slot_cost_rows, defaults.base) == (
+        3.6e5,
+        100.0,
+        "auto",
+    )
+    monkeypatch.setenv("EVENMOE_ADAPTIVE_RECENT_CHECKS", "6")
+    monkeypatch.setenv("EVENMOE_ADAPTIVE_DRIFT_THRESHOLD", "1.2")
+    tun = AdaptivePlacementPlanner(drift_threshold=1.3).tunables()
+    assert (tun.recent_checks, tun.drift_threshold) == (6, 1.3)
+
+
 def test_only_a_check_that_moves_something_logs_at_info(caplog):
-    recorded = skewed_counts(0, [1, 2])
-    committed = eplb_plan(recorded).physical_to_logical_map
+    recorded, committed, drifted = recorded_and_drifted()
     logger = "evenmoe.policies.l1.adaptive"
     with caplog.at_level("DEBUG", logger=logger):
-        adaptive_plan(recorded * 3, snapshots(committed))
-        adaptive_plan(skewed_counts(3, [9, 10, 11]), snapshots(committed), threshold=1.0)
+        run_checks(planner_for_tests(**GATE_OFF), committed, [recorded, drifted, drifted * 2])
     levels = [r.levelname for r in caplog.records if r.name == logger]
-    assert levels == ["DEBUG", "INFO"]
+    assert levels == ["DEBUG", "DEBUG", "INFO"]
 
 
 def _blocks(ep_size: int, local: int, seed: int = 0) -> list[list[int]]:

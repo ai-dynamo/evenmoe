@@ -1,41 +1,85 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
-"""Per-layer adaptive placement: re-plan only the layers whose placement drifted.
+"""Per-layer adaptive placement: re-plan a layer when its traffic drifted for good.
 
 A recorded EPLB placement is right for the traffic it was recorded on and
 wrong, layer by layer, for traffic from another domain. Which layers drift
 depends on the new traffic, so it cannot be decided when the placement is
 recorded. This planner decides it online, per layer, every time the framework
-asks for a rebalance:
+asks for a rebalance (a *check*), from the check's window of routed counts and
+the windows before it. The planner keeps those windows, so one instance must
+serve one model's rebalances in order (EvenMoE builds one per load balancer).
 
-* for every layer it measures the window's rank imbalance (max / mean of the
-  routed rows per EP rank, a logical expert's rows split evenly over its
-  replicas) under the committed placement;
-* only a layer whose imbalance exceeds ``threshold`` gets a fresh EPLB plan,
-  and it is re-planned only if that plan lowers the imbalance by at least
-  ``min_gain`` on samples it was not fitted on (fit on half of the window,
-  score on the other half, both ways), so a re-plan that would only fit the
-  window's noise is not made; stable layers therefore never move a byte;
-* a re-planned layer is relabelled to the committed one before it is
-  returned: the fresh plan's ranks are matched to the committed ranks that
-  already hold most of their experts, and within a rank an expert stays in
-  the slot it already occupies, so the framework moves only what changed.
+A layer's rank imbalance is max / mean of the routed rows per EP rank, a
+logical expert's rows split evenly over its replicas. A layer is re-planned
+with a fresh EPLB plan only when one of two causal confirmations passes:
 
-Without a committed placement in ``PlacementRequest.current`` (for example
-the startup placement computed from a recorded distribution), or while some EP
-ranks are inactive (elastic EP), it returns the fresh EPLB plan for every
-layer, identical to the base EPLB policy.
+* fast path, for an abrupt drift that lasts (a domain switch): the layer's
+  imbalance under the committed placement exceeds ``drift_threshold`` in this
+  window and in the previous one, and a plan fitted on the previous window
+  beats the committed placement on this window by ``fast_gain``. The layer is
+  re-planned from this window and its history restarts there. A burst inside
+  one window does not carry over into the next, so it moves nothing; a switch
+  moves a layer once, from the first window entirely after it;
+* slow path, for gradual drift: once ``recent_checks`` windows are in, a layer
+  whose imbalance over everything seen exceeds ``threshold`` is re-planned if
+  a plan fitted on the older windows (decaying with half-life
+  ``half_life_checks`` checks) beats the committed placement on the recent
+  windows by ``min_gain``. The new plan is fitted on all of them.
 
-A layer is judged only when the window holds enough routed rows for its
-imbalance to mean something (``min_rows_per_slot`` per physical slot on
-average); a window of a few decode steps leaves every layer as it is.
+A re-plan costs time too, so the confirmed layers then pass a cost gate, in
+rows of MoE work (one row is one token routed to one expert on one rank; MoE
+time follows the busiest rank's rows):
+
+* re-planning a layer saves its gain times the window's rows per rank for
+  each of the next ``horizon_checks`` checks, and costs ``slot_cost_rows`` per
+  physical slot whose expert changes;
+* the layers worth more than they cost are updated together, and only if
+  together they save more than ``update_cost_rows``, the fixed cost of one
+  weight update. Small gains wait until they add up.
+
+The defaults correspond to a 70 ms fixed update cost and about 20 us per moved
+slot at about 0.2 us of MoE time per routed row on one rank (H20, prefill);
+scale the two costs with the hardware and the expert size.
+
+A re-planned layer is relabelled to the committed one before it is returned:
+the fresh plan's nodes and ranks are matched to the committed ones that already
+hold most of their experts, and within a rank an expert stays in the slot it
+already occupies, so the framework moves only what changed. Kept layers keep
+their committed replica lists, order included.
+
+A layer is judged only when this window holds ``min_rows_per_slot`` routed
+rows per physical slot on average; a window of a few decode steps still joins
+the history but moves nothing.
+
+Without a committed placement in ``PlacementRequest.current`` (for example the
+startup placement computed from a recorded distribution), with a committed
+placement of another physical width (elastic EP scaling), or while some EP
+ranks are inactive, it returns the fresh EPLB plan for every layer, identical
+to the base EPLB policy, and the history restarts. A request for a subset of
+the layers gets the fresh EPLB plan for them and leaves the history alone.
 
 Tunables (constructor arguments, else the environment, read at every plan):
-``EVENMOE_ADAPTIVE_THRESHOLD``
-(default 1.05), ``EVENMOE_ADAPTIVE_MIN_GAIN`` (default 0.03),
-``EVENMOE_ADAPTIVE_MIN_ROWS_PER_SLOT`` (default 200) and
-``EVENMOE_ADAPTIVE_BASE`` (EPLB variant for the fresh plan, default ``auto``).
+
+=============================  =====================================  =======
+argument                       environment                            default
+=============================  =====================================  =======
+``threshold``                  ``EVENMOE_ADAPTIVE_THRESHOLD``         1.05
+``min_gain``                   ``EVENMOE_ADAPTIVE_MIN_GAIN``          0.03
+``drift_threshold``            ``EVENMOE_ADAPTIVE_DRIFT_THRESHOLD``   1.10
+``fast_gain``                  ``EVENMOE_ADAPTIVE_FAST_GAIN``         0.05
+``recent_checks``              ``EVENMOE_ADAPTIVE_RECENT_CHECKS``     4
+``half_life_checks``           ``EVENMOE_ADAPTIVE_HALF_LIFE_CHECKS``  8
+``horizon_checks``             ``EVENMOE_ADAPTIVE_HORIZON_CHECKS``    2
+``update_cost_rows``           ``EVENMOE_ADAPTIVE_UPDATE_COST_ROWS``  3.6e5
+``slot_cost_rows``             ``EVENMOE_ADAPTIVE_SLOT_COST_ROWS``    100
+``min_rows_per_slot``          ``EVENMOE_ADAPTIVE_MIN_ROWS_PER_SLOT`` 200
+``base``                       ``EVENMOE_ADAPTIVE_BASE``              auto
+=============================  =====================================  =======
+
+``base`` is the EPLB variant of the fresh plans. ``update_cost_rows=0`` and
+``slot_cost_rows=0`` turn the cost gate off.
 """
 
 from __future__ import annotations
@@ -43,7 +87,9 @@ from __future__ import annotations
 import logging
 import os
 import time
-from collections.abc import Callable, Mapping
+from collections import deque
+from collections.abc import Mapping
+from dataclasses import dataclass
 
 import torch
 from torch import Tensor
@@ -63,9 +109,32 @@ from evenmoe.policies.l1.eplb.algorithms import (
 
 logger = logging.getLogger(__name__)
 
-_DEFAULT_THRESHOLD = 1.05
-_DEFAULT_MIN_GAIN = 0.03
-_DEFAULT_MIN_ROWS_PER_SLOT = 200.0
+# (argument, environment variable, default, type)
+_TUNABLES: tuple[tuple[str, str, float | int, type], ...] = (
+    ("threshold", "EVENMOE_ADAPTIVE_THRESHOLD", 1.05, float),
+    ("min_gain", "EVENMOE_ADAPTIVE_MIN_GAIN", 0.03, float),
+    ("drift_threshold", "EVENMOE_ADAPTIVE_DRIFT_THRESHOLD", 1.10, float),
+    ("fast_gain", "EVENMOE_ADAPTIVE_FAST_GAIN", 0.05, float),
+    ("recent_checks", "EVENMOE_ADAPTIVE_RECENT_CHECKS", 4, int),
+    ("half_life_checks", "EVENMOE_ADAPTIVE_HALF_LIFE_CHECKS", 8.0, float),
+    ("horizon_checks", "EVENMOE_ADAPTIVE_HORIZON_CHECKS", 2.0, float),
+    ("update_cost_rows", "EVENMOE_ADAPTIVE_UPDATE_COST_ROWS", 3.6e5, float),
+    ("slot_cost_rows", "EVENMOE_ADAPTIVE_SLOT_COST_ROWS", 100.0, float),
+    ("min_rows_per_slot", "EVENMOE_ADAPTIVE_MIN_ROWS_PER_SLOT", 200.0, float),
+)
+# (tunable, lower bound, whether the bound itself is allowed)
+_BOUNDS: tuple[tuple[str, float, bool], ...] = (
+    ("threshold", 1.0, True),
+    ("drift_threshold", 1.0, True),
+    ("min_gain", 0.0, True),
+    ("fast_gain", 0.0, True),
+    ("recent_checks", 1, True),
+    ("half_life_checks", 0.0, False),
+    ("horizon_checks", 0.0, True),
+    ("update_cost_rows", 0.0, True),
+    ("slot_cost_rows", 0.0, True),
+    ("min_rows_per_slot", 0.0, True),
+)
 # Matchings up to this size use the exact Hungarian algorithm (pure Python,
 # O(n^3)); larger ones a greedy match by overlap, which costs O(n^2 log n).
 _EXACT_MATCH_MAX = 16
@@ -257,40 +326,25 @@ def maps_from_physical_to_logical(
     return l2p, count
 
 
-def held_out_gain(
-    sub_count: Tensor,
-    committed: Tensor,
-    fresh_plan: Callable[[Tensor], tuple[Tensor, Tensor, Tensor]],
-    ep_size: int,
-    *,
-    fallback: Tensor,
-) -> Tensor:
-    """Imbalance a re-plan removes on samples it was not fitted on, ``[layers]``.
+@dataclass(frozen=True)
+class AdaptiveTunables:
+    """The adaptive planner's tunables, resolved for one plan."""
 
-    A plan fitted on a window always beats the committed placement on that
-    same window, if only by fitting its noise. Fit on the even samples and
-    score on the odd ones, then the other way round, and average: a layer whose
-    traffic really drifted gains on held-out samples too, a layer that only
-    fluctuates does not. With fewer than two samples the in-window gain
-    (``fallback``) is used.
-    """
-
-    if sub_count.shape[0] < 2:
-        return fallback
-    halves = (sub_count[0::2], sub_count[1::2])
-    gains = []
-    for fit, score in (halves, halves[::-1]):
-        plan, _, _ = fresh_plan(fit)
-        held = score.to(torch.float64).sum(0).cpu()
-        gains.append(
-            rank_imbalance(committed, held, ep_size)
-            - rank_imbalance(plan.to("cpu", torch.int64), held, ep_size)
-        )
-    return (gains[0] + gains[1]) / 2
+    threshold: float
+    min_gain: float
+    drift_threshold: float
+    fast_gain: float
+    recent_checks: int
+    half_life_checks: float
+    horizon_checks: float
+    update_cost_rows: float
+    slot_cost_rows: float
+    min_rows_per_slot: float
+    base: str
 
 
 class AdaptivePlacementPlanner(PlacementPlanner):
-    """Keep each layer's committed placement unless its traffic has drifted."""
+    """Keep each layer's committed placement unless its traffic drifted for good."""
 
     name = "adaptive"
     logical_count = "global"
@@ -302,45 +356,66 @@ class AdaptivePlacementPlanner(PlacementPlanner):
         *,
         threshold: float | None = None,
         min_gain: float | None = None,
+        drift_threshold: float | None = None,
+        fast_gain: float | None = None,
+        recent_checks: int | None = None,
+        half_life_checks: float | None = None,
+        horizon_checks: float | None = None,
+        update_cost_rows: float | None = None,
+        slot_cost_rows: float | None = None,
         min_rows_per_slot: float | None = None,
         base: str | None = None,
     ) -> None:
-        self._threshold = threshold
-        self._min_gain = min_gain
-        self._min_rows_per_slot = min_rows_per_slot
+        self._overrides: dict[str, float | int | None] = {
+            "threshold": threshold,
+            "min_gain": min_gain,
+            "drift_threshold": drift_threshold,
+            "fast_gain": fast_gain,
+            "recent_checks": recent_checks,
+            "half_life_checks": half_life_checks,
+            "horizon_checks": horizon_checks,
+            "update_cost_rows": update_cost_rows,
+            "slot_cost_rows": slot_cost_rows,
+            "min_rows_per_slot": min_rows_per_slot,
+        }
         self._base = base
         self._plans_without_committed = 0
-        self._warned_single_sample = False
+        # Routed counts seen so far, [layers, logical] each: the decayed sum of
+        # the windows older than the recent ones, and the recent windows.
+        self._history: Tensor | None = None
+        self._recent: deque[Tensor] = deque()
 
-    def _tunables(self) -> tuple[float, float, float, str]:
-        threshold = self._threshold
-        if threshold is None:
-            threshold = float(os.environ.get("EVENMOE_ADAPTIVE_THRESHOLD", _DEFAULT_THRESHOLD))
-        min_gain = self._min_gain
-        if min_gain is None:
-            min_gain = float(os.environ.get("EVENMOE_ADAPTIVE_MIN_GAIN", _DEFAULT_MIN_GAIN))
-        min_rows = self._min_rows_per_slot
-        if min_rows is None:
-            min_rows = float(
-                os.environ.get("EVENMOE_ADAPTIVE_MIN_ROWS_PER_SLOT", _DEFAULT_MIN_ROWS_PER_SLOT)
-            )
+    def tunables(self) -> AdaptiveTunables:
+        """The tunables the next plan uses (constructor, else environment, else default)."""
+
+        values: dict[str, float | int] = {}
+        for name, env, default, kind in _TUNABLES:
+            value = self._overrides[name]
+            values[name] = kind(os.environ.get(env, default)) if value is None else kind(value)
+        for name, bound, inclusive in _BOUNDS:
+            value = values[name]
+            if value < bound or (value == bound and not inclusive):
+                rule = ">=" if inclusive else ">"
+                raise ValueError(f"Adaptive placement needs {name} {rule} {bound}, got {value}.")
         base = self._base or os.environ.get("EVENMOE_ADAPTIVE_BASE", "auto")
-        if threshold < 1.0 or min_gain < 0.0 or min_rows < 0.0:
-            raise ValueError(
-                "Adaptive placement needs threshold >= 1, min_gain >= 0 and min_rows_per_slot >= 0."
-            )
         if base != "auto" and base not in EplbAlgorithm.__members__:
             raise ValueError(
                 f"Adaptive placement base {base!r} is not an EPLB variant; use 'auto' or one of "
                 f"{sorted(EplbAlgorithm.__members__)}."
             )
-        return threshold, min_gain, min_rows, base
+        return AdaptiveTunables(base=base, **values)  # type: ignore[arg-type]
+
+    def reset(self) -> None:
+        """Forget the routed counts seen so far."""
+
+        self._history = None
+        self._recent = deque()
 
     def plan(self, request: PlacementRequest) -> PlacementPlan:
         policy = PlacementPolicyConfig.from_value(request.policy)
         if policy.name != self.name:
             raise ValueError(f"AdaptivePlacementPlanner received policy {policy.name!r}.")
-        threshold, min_gain, min_rows, base = self._tunables()
+        tun = self.tunables()
         started = time.perf_counter()
 
         logical_count = request.stats.logical_count
@@ -356,13 +431,13 @@ class AdaptivePlacementPlanner(PlacementPlanner):
         topology = request.topology
         ep_size = topology.num_physical_experts // topology.num_local_physical_experts
         algorithm = compute_algorithm(
-            raw_algorithm=base, num_groups=topology.num_groups, num_nodes=topology.num_nodes
+            raw_algorithm=tun.base, num_groups=topology.num_groups, num_nodes=topology.num_nodes
         )
         metadata = {"requested_policy": self.name, "resolved_policy": algorithm.name}
 
-        def fresh_plan(count: Tensor) -> tuple[Tensor, Tensor, Tensor]:
+        def fresh_plan(count: Tensor) -> Tensor:
             # EPLB plans every layer independently, so a subset of layers can be planned alone.
-            return rebalance_experts(
+            p2l, _, _ = rebalance_experts(
                 tokens_per_expert=count,
                 num_physical_experts=topology.num_physical_experts,
                 num_local_physical_experts=topology.num_local_physical_experts,
@@ -371,6 +446,7 @@ class AdaptivePlacementPlanner(PlacementPlanner):
                 algorithm=algorithm,
                 active_ranks=topology.active_ranks,
             )
+            return p2l.to("cpu", torch.int64)
 
         current: Mapping[int, PlacementSnapshot] | None = request.current
         num_layers, num_logical = logical_count.shape[1:]
@@ -400,7 +476,18 @@ class AdaptivePlacementPlanner(PlacementPlanner):
             reason = "inactive EP ranks"
         if reason is not None or current is None:  # (current is None implies a reason)
             logger.info("adaptive placement: %s, planning every layer with EPLB", reason)
-            p2l, l2p, count = fresh_plan(logical_count)
+            if reason != "committed placement covers other layers":
+                # Every layer is re-planned from this window: its statistics restart.
+                self.reset()
+            p2l, l2p, count = rebalance_experts(
+                tokens_per_expert=logical_count,
+                num_physical_experts=topology.num_physical_experts,
+                num_local_physical_experts=topology.num_local_physical_experts,
+                num_groups=topology.num_groups,
+                num_nodes=topology.num_nodes,
+                algorithm=algorithm,
+                active_ranks=topology.active_ranks,
+            )
             return PlacementPlan(
                 physical_to_logical_map=p2l,
                 logical_to_all_physical_map=l2p,
@@ -415,63 +502,136 @@ class AdaptivePlacementPlanner(PlacementPlanner):
             ]
         )
         window = logical_count.to(torch.float64).sum(0).cpu()
+        if self._recent and (
+            self._recent[0].shape != window.shape or self._recent.maxlen != tun.recent_checks
+        ):
+            self.reset()  # another model shape or history length
+        if self._recent.maxlen != tun.recent_checks:
+            self._recent = deque(self._recent, maxlen=tun.recent_checks)
         before = rank_imbalance(committed, window, ep_size)
-        after = before.clone()
-        # Only layers already over the threshold, with enough rows for that to
-        # be more than sampling noise, are worth a fresh plan.
-        enough = window.sum(-1) >= min_rows * topology.num_physical_experts
-        candidates = ((before > threshold) & enough).nonzero().flatten()
-        out = committed.clone()
-        replanned: list[int] = []
-        moved = 0
-        if candidates.numel() > 0:
-            if logical_count.shape[0] < 2 and not self._warned_single_sample:
-                self._warned_single_sample = True
-                logger.warning(
-                    "adaptive placement: a one-sample window cannot confirm a re-plan on held-out "
-                    "samples, so the in-window gain decides; pass per-pass counts to keep the "
-                    "noise guard"
-                )
-            sub = logical_count[:, candidates.to(logical_count.device), :]
-            fresh, _, _ = fresh_plan(sub)
-            fresh = fresh.to("cpu", torch.int64)
-            after[candidates] = rank_imbalance(fresh, window[candidates], ep_size)
-            gain = held_out_gain(
-                sub,
-                committed[candidates],
-                fresh_plan,
-                ep_size,
-                fallback=before[candidates] - after[candidates],
+        # Only windows with enough rows for a layer's imbalance to be more than
+        # sampling noise can move the layer.
+        enough = window.sum(-1) >= tun.min_rows_per_slot * topology.num_physical_experts
+        gains: dict[int, float] = {}
+        proposals: dict[int, Tensor] = {}
+
+        # Fast path: a drift that lasts. Over the threshold in this window and
+        # the previous one, and a plan fitted on the previous window must hold
+        # up on this one; the re-plan is fitted on this window.
+        previous = self._recent[-1] if self._recent else None
+        fast: list[int] = []
+        if previous is not None:
+            lasting = (
+                (before > tun.drift_threshold)
+                & (rank_imbalance(committed, previous, ep_size) > tun.drift_threshold)
+                & enough
             )
-            for i, layer in enumerate(candidates.tolist()):
-                if float(gain[i]) < min_gain:
-                    continue
-                relabelled = relabel_to_committed(
-                    fresh[i].tolist(),
+            fast = lasting.nonzero().flatten().tolist()
+        if fast and previous is not None:
+            past = fresh_plan(previous[fast].unsqueeze(0))
+            gain = before[fast] - rank_imbalance(past, window[fast], ep_size)
+            keep = [i for i, g in enumerate(gain.tolist()) if g >= tun.fast_gain]
+            if keep:
+                layers = [fast[i] for i in keep]
+                index = torch.tensor(layers, device=logical_count.device)
+                plans = fresh_plan(logical_count[:, index, :])
+                for j, i in enumerate(keep):
+                    gains[fast[i]], proposals[fast[i]] = float(gain[i]), plans[j]
+        fast_layers = set(proposals)
+
+        # Slow path: a plan fitted on the older windows must beat the committed
+        # placement on the recent ones (this one included); the re-plan is
+        # fitted on all of them.
+        if len(self._recent) == tun.recent_checks:  # this window pushes the oldest out
+            oldest = self._recent[0]
+            decay = 0.5 ** (1.0 / tun.half_life_checks)
+            self._history = (
+                oldest.clone() if self._history is None else decay * self._history + oldest
+            )
+        self._recent.append(window)
+        history = self._history
+        if history is not None and len(self._recent) == tun.recent_checks:
+            recent = torch.stack(list(self._recent)).sum(0)
+            longrun = history + recent
+            # A layer whose statistics just restarted has no older windows to fit on.
+            over = (
+                (rank_imbalance(committed, longrun, ep_size) > tun.threshold)
+                & enough
+                & (history.sum(-1) > 0)
+            )
+            slow = [layer for layer in over.nonzero().flatten().tolist() if layer not in proposals]
+            if slow:
+                past = fresh_plan(history[slow].unsqueeze(0))
+                gain = rank_imbalance(committed[slow], recent[slow], ep_size) - rank_imbalance(
+                    past, recent[slow], ep_size
+                )
+                keep = [i for i, g in enumerate(gain.tolist()) if g >= tun.min_gain]
+                if keep:
+                    plans = fresh_plan(longrun[[slow[i] for i in keep]].unsqueeze(0))
+                    for j, i in enumerate(keep):
+                        gains[slow[i]], proposals[slow[i]] = float(gain[i]), plans[j]
+
+        # Cost gate: move the layers worth their slots, together, and only if
+        # they save more than one weight update costs.
+        rows_per_rank = window.sum(-1) / ep_size
+        chosen: dict[int, Tensor] = {}
+        moved_by_layer: dict[int, int] = {}
+        worth_rows = 0.0
+        for layer, fresh in proposals.items():
+            relabelled = torch.tensor(
+                relabel_to_committed(
+                    fresh.tolist(),
                     committed[layer].tolist(),
                     ep_size=ep_size,
                     num_nodes=topology.num_nodes,
-                )
-                out[layer] = torch.tensor(relabelled, dtype=torch.int64)
-                moved += int((out[layer] != committed[layer]).sum())
-                replanned.append(layer)
+                ),
+                dtype=torch.int64,
+            )
+            moved_slots = int((relabelled != committed[layer]).sum())
+            worth = (
+                gains[layer] * float(rows_per_rank[layer]) * tun.horizon_checks
+                - tun.slot_cost_rows * moved_slots
+            )
+            if worth > 0:
+                chosen[layer], moved_by_layer[layer] = relabelled, moved_slots
+                worth_rows += worth
+        if worth_rows <= tun.update_cost_rows:
+            chosen, moved_by_layer = {}, {}
+        replanned = sorted(chosen)
+        restarted = [layer for layer in replanned if layer in fast_layers]
+        # A layer re-planned on the fast path starts its statistics over from this window.
+        for layer in restarted:
+            if self._history is not None:
+                self._history[layer] = 0.0
+            for i in range(len(self._recent) - 1):
+                self._recent[i][layer] = 0.0
+
+        out = committed.clone()
+        for layer in replanned:
+            out[layer] = chosen[layer]
+        moved = sum(moved_by_layer.values())
+        after = before.clone()
+        if replanned:
+            after[replanned] = rank_imbalance(out[replanned], window[replanned], ep_size)
 
         # Every rank logs every check; only a check that moves something is news.
         if replanned or logger.isEnabledFor(logging.DEBUG):
-            final = before.clone()
-            final[replanned] = after[replanned]
             (logger.info if replanned else logger.debug)(
-                "adaptive placement: %d/%d layers with enough rows, %d over %.3f, re-planned %d "
-                "(%s), moved %d slots; max imbalance %.3f -> %.3f; %.1f ms",
+                "adaptive placement: %d/%d layers with enough rows, %d confirmed worth %.3g rows "
+                "of MoE work (one update costs %.3g); re-planned %d (%d fast, %d slow: %s), "
+                "moved %d slots; max imbalance %.3f -> %.3f; %.1f ms",
                 int(enough.sum()),
                 num_layers,
-                int(candidates.numel()),
-                threshold,
+                len(proposals),
+                worth_rows,
+                tun.update_cost_rows,
                 len(replanned),
+                len(restarted),
+                len(replanned) - len(restarted),
                 ",".join(map(str, replanned)),
                 moved,
                 float(before.max()),
-                float(final.max()),
+                float(after.max()),
                 1e3 * (time.perf_counter() - started),
             )
         l2p, count = maps_from_physical_to_logical(out, num_logical)
@@ -507,11 +667,12 @@ class AdaptivePlacementPlanner(PlacementPlanner):
             logical_to_physical_count=count.to(device),
             metadata={
                 **metadata,
-                "adaptive_threshold": threshold,
-                "adaptive_min_gain": min_gain,
                 "replanned_layers": tuple(replanned),
+                "fast_layers": tuple(restarted),
+                "proposed_layers": tuple(sorted(proposals)),
                 "moved_slots": moved,
+                "worth_rows": worth_rows,
                 "imbalance_before": before.tolist(),
-                "imbalance_fresh": after.tolist(),
+                "imbalance_after": after.tolist(),
             },
         )
