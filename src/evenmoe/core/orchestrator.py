@@ -123,10 +123,11 @@ class MoELoadBalancer:
         still overrides it for one call, and the constructor's L1/L2
         compatibility check applies to it. It is not part of ``options``.
 
-        A policy that reads the global rank load falls back to its declared
-        fallback when the per-layer collective is unsafe: with no
-        ``collectives`` and EP size > 1, or on ``a2a_backend`` MegaMoE, where
-        every EP rank entering the collective has not been verified.
+        A policy that reads the global rank load or exchanges counts itself
+        falls back to its declared fallback when the per-layer collective is
+        unsafe: with no ``collectives`` and EP size > 1, or on ``a2a_backend``
+        MegaMoE, where every EP rank entering the collective has not been
+        verified.
         """
 
         pipeline = RoutingPipeline.from_value(algorithm, registry=registry)
@@ -137,7 +138,7 @@ class MoELoadBalancer:
         else:
             unsafe = None
         if unsafe:
-            pipeline = pipeline.without_global_rank_load(unsafe)
+            pipeline = pipeline.without_ep_collective(unsafe)
         context = RouterBuildContext(
             ep_size=ep_size,
             source_rank=source_rank,

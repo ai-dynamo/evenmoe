@@ -14,8 +14,9 @@ source rank), so a fast peer writing call ``e + 1`` never overwrites call
 always-valid fallback and still advances ``epoch``. Every EP rank must make
 every call, in the same order, and calls must not overlap. A rank that skips a
 call cannot hang the others (they wait at most ``timeout_ns``), but the
-counters stay out of step, so after a few consecutive failures a process
-stops exchanging and keeps its rows local.
+counters stay out of step, so after a few consecutive timeouts a process
+stops exchanging and keeps its rows local for the rest of its life. An
+overflowing value fails only that call.
 """
 
 from __future__ import annotations

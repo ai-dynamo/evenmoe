@@ -10,8 +10,9 @@
 //   nv, [P + 1] tile rows, zero padding to W = round_up(P + 2, 4) -- and, with
 //   peer buffers, all-gathers every rank's row over NVLink (protocol in
 //   evenmoe/kernels/p2p.py); without them it only writes the row. After
-//   kTwfMaxFailures consecutive failed exchanges (a rank that keeps skipping
-//   calls) the process stops exchanging and keeps rows local.
+//   kTwfMaxFailures consecutive timed-out or overwritten exchanges (a rank
+//   that keeps skipping calls) the process stops exchanging and keeps rows
+//   local; an overflowing value keeps only that call local.
 // K2 twf_plan_assign: every CTA computes the same plan, then assigns its
 //   tokens. T = the largest tile reported by a rank with tokens (this rank's
 //   own after a failed exchange). Rank r costs 4T * tiles_r + wr4 * rows_r
@@ -188,7 +189,9 @@ __global__ void __launch_bounds__(kTwfThreads) twf_count_exchange_kernel(const I
   if (tid == 0) {
     status[0] = failed;
     state[0] = epoch;
-    state[1] = failed ? state[1] + 1 : 0;
+    // Only a missed call counts toward stopping the exchange: an overflow (a
+    // batch of 0xFFFF rows or more) is in step and keeps this call local.
+    state[1] = (failed & (kTwfFailTimeout | kTwfFailOverwritten)) ? state[1] + 1 : 0;
     if (state[1] == kTwfMaxFailures) {
       printf("evenmoe waterfill: WARNING rank %d stops the P2P count exchange after %d consecutive failures "
              "(a rank keeps missing routing calls); shared rows stay local from now on\n",

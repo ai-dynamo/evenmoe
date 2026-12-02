@@ -29,7 +29,9 @@ tile in ``metadata["tile_rows"]``): place the shared rows in whole GEMM tiles of
 a plan every rank computes from the exchanged per-expert counts
 (:mod:`evenmoe.kernels.tile_waterfill`). It replaces both options above: it
 exchanges the counts itself and may place a shared row on any rank. Every EP
-rank must make every routing call, idle ranks included (with an empty batch).
+rank must make every routing call, idle ranks included (with an empty batch);
+where that is not verified (after LPLB, without collectives, on MegaMoE) and
+with UltraEP, it falls back to ``local`` row-level Waterfill.
 """
 
 from __future__ import annotations
@@ -232,6 +234,12 @@ class WaterfillL2Router(TokenRouter):
 
 def _configure(config: RoutingPolicyConfig) -> RoutingPolicySpec:
     tile = TileConfig.from_config(config)
+    # TODO: read load_view / candidates from ``config`` once a deployment can pass them.
+    local = replace(
+        ROUTING_POLICY,
+        configure=None,
+        build_router=partial(_build_router, candidates=waterfill_option("candidates")),
+    )
     if tile.tile_rows > 1:
         if config.enabled_stages is not None:
             raise ValueError(
@@ -239,23 +247,22 @@ def _configure(config: RoutingPolicyConfig) -> RoutingPolicySpec:
                 "restricted to some stages."
             )
         # Tile mode exchanges the counts itself and may use any rank, so
-        # WATERFILL_LOAD_VIEW / WATERFILL_CANDIDATES do not apply to it.
+        # WATERFILL_LOAD_VIEW / WATERFILL_CANDIDATES do not apply to it. Where
+        # its exchange is unsafe (after LPLB, without collectives, on MegaMoE)
+        # or with UltraEP (not validated), it falls back to local row-level
+        # Waterfill.
         return replace(
             ROUTING_POLICY,
             configure=None,
             rank_load=None,  # counts the routed physical ids itself
+            exchanges_counts=True,
             requires_placement_state=True,  # the framework calls prepare_layer, which sets up P2P
             supported_a2a_backends=(A2A_DEEPEP, A2A_MEGAMOE),
-            incompatible_with=frozenset({"ultraep"}),  # not validated with tile mode
+            incompatible_with=frozenset({"lplb", "ultraep"}),
             supports_concurrent_microbatches=False,  # one P2P epoch per process
             build_router=partial(_build_router, tile=tile),
+            fallback=local,
         )
-    # TODO: read load_view / candidates from ``config`` once a deployment can pass them.
-    local = replace(
-        ROUTING_POLICY,
-        configure=None,
-        build_router=partial(_build_router, candidates=waterfill_option("candidates")),
-    )
     if waterfill_option("load_view") == "local":
         return local
     # Not every rank is guaranteed to enter LPLB's collective, so a second

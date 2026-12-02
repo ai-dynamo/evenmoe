@@ -73,7 +73,7 @@ Waterfill slows decode in every combination (GLM-5.3 TPOT +5% to +12% over EPLB 
 
 ¹ METRO acts on decode steps and needs the vLLM integration's METRO decode-routing fixes. In vLLM it helps only at small decode batches: on DeepSeek-V3 EP8 (H20) with 64 redundant experts it lowered TPOT by 4.4% at 1 request per rank and raised it from 16 requests per rank. See [vLLM](#vllm).
 
-² Needs the framework hooks in [Waterfill tile mode](#waterfill-tile-mode-decode).
+² DeepEP only; see [Waterfill tile mode](#waterfill-tile-mode-decode).
 
 ## Performance
 
@@ -181,7 +181,7 @@ LPLB requires redundant replicas (`--ep-num-redundant-experts > 0`) and a record
 
 #### Waterfill tile mode (decode)
 
-A grouped GEMM pays for whole `BLOCK_M`-row tiles, so in decode a rank's MoE time follows its tiles, not its rows. `tile_rows` > 1 (policy metadata or `EVENMOE_WATERFILL_TILE_ROWS`; the default 1 is row-level Waterfill, unchanged) makes Waterfill place the shared-expert rows in whole tiles of a plan every rank computes from the exchanged per-expert counts (NVLink P2P in one node, else the framework all-reduce); `tile_rho` / `EVENMOE_WATERFILL_TILE_RHO` (1.5) weighs a tile's worth of rows against a tile. Enable it for decode with the DeepEP or MegaMoE backend and set `tile_rows` to the MoE kernel's tile: 64 for DeepGEMM's masked grouped GEMM and MegaMoE on SM90; a framework may also pass its kernel's `BLOCK_M` per call in `RoutingRequest.metadata["tile_rows"]`. It requires every EP rank to make every routing call (an idle rank routes an empty batch), at most 32 EP ranks, and no two-batch overlap; it composes with `static` and `lplb`, not with UltraEP. `WATERFILL_LOAD_VIEW` and `WATERFILL_CANDIDATES` do not apply to it: it exchanges the counts itself and may place a shared row on any rank.
+A grouped GEMM pays for whole `BLOCK_M`-row tiles, so in decode a rank's MoE time follows its tiles, not its rows. `tile_rows` > 1 (policy metadata or `EVENMOE_WATERFILL_TILE_ROWS`; the default 1 is row-level Waterfill, unchanged) makes Waterfill place the shared-expert rows in whole tiles of a plan every rank computes from the exchanged per-expert counts (NVLink P2P in one node, else the framework all-reduce); `tile_rho` / `EVENMOE_WATERFILL_TILE_RHO` (1.5) weighs a tile's worth of rows against a tile. Enable it for decode with the DeepEP backend and set `tile_rows` to the MoE kernel's tile: 64 for DeepGEMM's masked grouped GEMM and MegaMoE on SM90; a framework may also pass its kernel's `BLOCK_M` per call in `RoutingRequest.metadata["tile_rows"]`. It requires every EP rank to make every routing call (an idle rank routes an empty batch), at most 32 EP ranks, and no two-batch overlap. After LPLB, without a collectives adapter, on MegaMoE (where every rank routing every call is not verified) and with UltraEP it falls back to `local` row-level Waterfill with a warning. `WATERFILL_LOAD_VIEW` and `WATERFILL_CANDIDATES` do not apply to it: it exchanges the counts itself and may place a shared row on any rank.
 
 ### vLLM
 

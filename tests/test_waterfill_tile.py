@@ -146,20 +146,40 @@ def test_tile_rows_one_routes_exactly_like_the_row_kernel(dynamic, candidates):
         assert torch.equal(dec.shared_expert_rank, want.shared_expert_rank)
 
 
+def _waterfill_spec(algorithm):
+    return next(step.spec for step in RoutingPipeline.from_value(algorithm).steps if step.spec.name == "waterfill")
+
+
 def test_tile_mode_capabilities_knobs_and_composition(monkeypatch):
     monkeypatch.setenv("EVENMOE_WATERFILL_TILE_ROWS", "24")
     monkeypatch.setenv("EVENMOE_WATERFILL_TILE_RHO", "1.25")
     spec = ROUTING_POLICY.resolve(RoutingPolicyConfig("waterfill"))
-    assert spec.rank_load is None and spec.requires_placement_state  # so the framework calls prepare_layer
+    assert spec.rank_load is None and spec.exchanges_counts
+    assert spec.requires_placement_state  # so the framework calls prepare_layer
     assert RoutingPipeline.from_value("static+waterfill").capabilities.requires_placement_state
     assert spec.supported_a2a_backends == ("deepep", "megamoe") and not spec.supports_concurrent_microbatches
-    for algorithm in ("static+waterfill", "lplb+waterfill"):
-        RoutingPipeline.from_value(algorithm)
-    with pytest.raises(ValueError, match="cannot be combined with"):
-        RoutingPipeline.from_value("ultraep+waterfill")
-    lb = MoELoadBalancer.from_algorithm("waterfill", ep_size=R, source_rank=1, experts_per_rank=PER)
+    assert _waterfill_spec("static+waterfill").exchanges_counts
+    for algorithm in ("lplb+waterfill", "ultraep+waterfill"):  # fall back to local row-level Waterfill
+        fallback = _waterfill_spec(algorithm)
+        assert fallback.rank_load == "local" and not fallback.exchanges_counts
+    collectives = object()  # never called: tile mode exchanges through ep_collectives
+    lb = MoELoadBalancer.from_algorithm(
+        "waterfill", ep_size=R, source_rank=1, experts_per_rank=PER, collectives=collectives, a2a_backend="deepep"
+    )
     assert lb._routing_policies["waterfill"].tile_mode.config == TileConfig(24, 1.25)
     assert ROUTING_POLICY.resolve(RoutingPolicyConfig("waterfill", metadata={"tile_rows": 1})).rank_load == "global"
+
+
+@pytest.mark.parametrize(
+    "kwargs",
+    [{"collectives": object(), "a2a_backend": "megamoe"}, {"collectives": None}],
+    ids=["megamoe", "no-collectives"],
+)
+def test_tile_mode_falls_back_where_its_exchange_is_unsafe(monkeypatch, kwargs):
+    monkeypatch.setenv("EVENMOE_WATERFILL_TILE_ROWS", "64")
+    lb = MoELoadBalancer.from_algorithm("waterfill", ep_size=R, source_rank=1, experts_per_rank=PER, **kwargs)
+    router = lb._routing_policies["waterfill"]
+    assert router.tile_mode is None and router.candidates == "routed"
 
 
 def test_tile_mode_config_errors(monkeypatch):
@@ -250,6 +270,27 @@ def test_a_rank_that_keeps_skipping_calls_cannot_stall_the_others():
             assert all(st & 1 for st in statuses)  # timed out, rows kept local
         else:
             assert statuses == [8] * (R - 1)  # stopped exchanging: no more waiting
+
+
+@cuda
+def test_an_overflowing_batch_keeps_its_call_local_without_stopping_the_exchange():
+    from evenmoe.kernels.tile_waterfill import count_and_exchange, payload_width
+
+    exchanges = ref.local_peer_exchanges(R, payload_width(P))
+    streams = [torch.cuda.Stream() for _ in range(R)]
+    big = _batch(7, 0xFFFF).to(torch.int32).cuda()  # rank 0's row count does not fit 16 bits
+    small = _batch(8, 4).to(torch.int32).cuda()
+    for call in range(10):  # more than the 8 failures that would stop a missed-call exchange
+        last = call == 9  # then a batch that fits goes through again
+        outs = [None] * R
+        torch.cuda.synchronize()
+        for r in range(R):
+            x, nv = (big, 0xFFFF) if r == 0 and not last else (small, 4)
+            with torch.cuda.stream(streams[r]):
+                outs[r] = count_and_exchange(x, P, nv, 64, exchanges[r])
+        torch.cuda.synchronize()
+        assert [int(status.item()) for _, status in outs] == [0 if last else 4] * R
+        assert all(int(ex.state[1].item()) == 0 for ex in exchanges)
 
 
 class _Coll:
