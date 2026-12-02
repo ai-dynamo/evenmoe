@@ -14,6 +14,7 @@ from evenmoe import (
     RoutingPipeline,
 )
 from evenmoe.core.policy import PolicyRegistry, RoutingPolicySpec
+from evenmoe.policies.registry import builtin_registry
 
 
 def _placement() -> PlacementSnapshot:
@@ -100,11 +101,22 @@ def test_fake_is_a_pre_topk_preset_with_dynamic_default():
         "waterfill+waterfill",
         "unknown",
         "static+",
+        "",
+        "none",
+        "disabled",
     ],
 )
 def test_routing_pipeline_rejects_invalid_composition(value):
     with pytest.raises(ValueError):
         RoutingPipeline.from_value(value)
+
+
+@pytest.mark.unit
+def test_none_is_the_only_way_to_select_no_routing():
+    pipeline = RoutingPipeline.from_value(None)
+
+    assert pipeline.steps == ()
+    assert pipeline.name == "disabled"
 
 
 class _PreparingRouter:
@@ -250,21 +262,44 @@ def test_lplb_local_count_mode_is_declared_by_the_policy(monkeypatch):
 
 
 @pytest.mark.unit
-def test_waterfill_global_load_mode_is_declared_by_the_policy(monkeypatch):
-    monkeypatch.setenv("WATERFILL_USE_GLOBAL_LOAD", "1")
+@pytest.mark.parametrize(("env", "rank_load"), [(None, "global"), ("local", "local")])
+def test_waterfill_load_view_is_declared_by_the_policy(monkeypatch, env, rank_load):
+    if env is None:
+        monkeypatch.delenv("WATERFILL_LOAD_VIEW", raising=False)
+    else:
+        monkeypatch.setenv("WATERFILL_LOAD_VIEW", env)
 
-    pipeline = RoutingPipeline.from_value("waterfill")
-    waterfill = pipeline.steps[1]
-
-    assert waterfill.spec.rank_load == "global"
+    assert RoutingPipeline.from_value("waterfill").spec_for("waterfill").rank_load == rank_load
 
 
 @pytest.mark.unit
-def test_global_waterfill_rejects_lplb_until_collectives_are_uniform(monkeypatch):
-    monkeypatch.setenv("WATERFILL_USE_GLOBAL_LOAD", "1")
+def test_global_waterfill_falls_back_to_local_after_lplb(monkeypatch, caplog):
+    monkeypatch.delenv("WATERFILL_LOAD_VIEW", raising=False)
 
-    with pytest.raises(ValueError, match="waterfill cannot be combined with.*lplb"):
-        RoutingPipeline.from_value("lplb+waterfill")
+    with caplog.at_level("WARNING"):
+        pipeline = RoutingPipeline.from_value("lplb+waterfill")
+
+    assert pipeline.spec_for("waterfill").rank_load == "local"
+    assert len(caplog.records) == 1
+    assert "cannot be combined with ['lplb']" in caplog.records[0].getMessage()
+
+
+@pytest.mark.unit
+def test_a_conflict_without_fallback_is_an_error():
+    base = builtin_registry()
+    registry = PolicyRegistry(
+        physical_routers=base.physical_routers,
+        shared_expert_routers={
+            "picky": RoutingPolicySpec(
+                "picky", RoutingPhase.SHARED_EXPERT, incompatible_with={"lplb"}
+            ),
+        },
+        default_physical_router=base.default_physical_router,
+        placement_planners=base.placement_planners,
+    )
+
+    with pytest.raises(ValueError, match="picky cannot be combined with.*lplb"):
+        RoutingPipeline.from_value("lplb+picky", registry=registry)
 
 
 @pytest.mark.unit
@@ -330,13 +365,16 @@ def test_from_algorithm_builds_routers_from_policy_declarations():
         source_rank=1,
         experts_per_rank=8,
         registry=registry,
+        placement_policy="external_l1",
         backend="stub",
     )
 
     assert isinstance(mlb._routing_policies["external"], _Router)
     assert (seen["context"].ep_size, seen["context"].source_rank) == (4, 1)
     assert seen["context"].experts_per_rank == 8
+    # placement_policy configures the balancer; it is not a builder option.
     assert seen["context"].options == {"backend": "stub"}
+    assert mlb.placement_policy == "external_l1"
 
 
 @pytest.mark.unit
@@ -407,7 +445,7 @@ def test_default_placement_planners_come_from_the_registry():
 
 
 @pytest.mark.unit
-@pytest.mark.parametrize("algorithm", ["disabled", "static", "dynamic", "fake", "lplb"])
+@pytest.mark.parametrize("algorithm", [None, "static", "dynamic", "fake", "lplb"])
 def test_replica_policies_do_not_restrict_a2a_backend(algorithm):
     assert RoutingPipeline.from_value(algorithm).capabilities.supported_a2a_backends is None
 
@@ -472,3 +510,57 @@ def test_policy_rejects_invalid_backend_restriction(backends):
         RoutingPolicySpec(
             "external", RoutingPhase.PHYSICAL_ROUTING, supported_a2a_backends=backends
         )
+
+
+_ULTRAEP_DEPLOYMENT = {
+    "num_redundant_experts": 32,
+    "carries_placement_metadata": True,
+    "ep_size": 8,
+    "num_logical_experts": 256,
+}
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize(
+    "overrides, message",
+    [
+        ({"ep_size": 1}, "more than one rank"),
+        ({"num_redundant_experts": 12}, "redundant experts to split evenly"),
+        ({"num_logical_experts": 250}, "logical experts to split evenly"),
+    ],
+)
+def test_ultraep_reports_its_rank_local_layout_preconditions(overrides, message):
+    """Reported while the framework reads its configuration, not at the first
+    solve in the middle of a forward pass."""
+    reason = RoutingPipeline.from_value("ultraep").is_applicable(
+        ExpertDeploymentConfig(**{**_ULTRAEP_DEPLOYMENT, **overrides})
+    )
+    assert reason is not None and message in reason
+
+
+@pytest.mark.unit
+def test_ultraep_layout_checks_only_what_the_framework_provides():
+    pipeline = RoutingPipeline.from_value("ultraep")
+    assert pipeline.is_applicable(ExpertDeploymentConfig(**_ULTRAEP_DEPLOYMENT)) is None
+    # Without ep_size, the rank-local checks have nothing to check against.
+    assert (
+        pipeline.is_applicable(
+            ExpertDeploymentConfig(num_redundant_experts=12, carries_placement_metadata=True)
+        )
+        is None
+    )
+    # Without the expert count, the remaining checks still run.
+    deployment = {**_ULTRAEP_DEPLOYMENT, "num_logical_experts": None}
+    assert pipeline.is_applicable(ExpertDeploymentConfig(**deployment)) is None
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("algorithm", ["static", "lplb", "waterfill", "lplb+waterfill"])
+def test_rank_local_layout_is_not_a_requirement_of_other_policies(algorithm):
+    deployment = {**_ULTRAEP_DEPLOYMENT, "ep_size": 1, "num_redundant_experts": 3}
+    assert (
+        RoutingPipeline.from_value(algorithm).is_applicable(
+            ExpertDeploymentConfig(**deployment, routes_shared_expert=True)
+        )
+        is None
+    )

@@ -53,6 +53,24 @@ Support below refers to EvenMoE's `main`-branch adapters; serving requires the c
 
 Compose L2 policies with `+`, for example `lplb+waterfill` or `ultraep+waterfill`, subject to the framework support above.
 
+### Waterfill options
+
+Two environment variables shape Waterfill. Set them in the serving framework's environment; the defaults need no setting.
+
+- `WATERFILL_LOAD_VIEW`: `global` (default) balances against every rank's load, gathered with one all-reduce per MoE layer; `local` uses this rank's own load and no collective. `global` falls back to `local` with a warning after LPLB, without a collectives adapter, and on MegaMoE.
+- `WATERFILL_CANDIDATES`: `routed` (default) sends a token's shared expert only to its own rank or a rank its routed experts already go to; `all` allows any rank.
+
+Prefill change versus EPLB, 8 × H20, SGLang TP8/EP8 + DeepEP, three rounds (same-domain GSM8K / MMLU; cross-domain GSM8K / MMLU):
+
+| Load view + candidates | DeepSeek-V3 | GLM-5.3 |
+|:---|:---|:---|
+| `global` + `routed` (default) | +0.31% / +0.06%; +4.32% / +3.89% | +1.16% / +0.80%; +4.37% / +4.49% |
+| `global` + `all` | +0.25% / −0.08%; +4.32% / +3.89% | +1.14% / +0.71%; +4.34% / +4.48% |
+| `local` + `routed` | −0.28% / −0.25%; +4.01% / +3.27% | −0.08% / −0.04%; +3.79% / +3.60% |
+| `local` + `all` | −0.57% / −0.60%; +4.03% / +3.30% | −0.50% / −0.34%; +3.93% / +3.67% |
+
+Waterfill slows decode in every combination (GLM-5.3 TPOT +5% to +12% over EPLB at concurrency 8 and 64), so enable it on prefill instances only.
+
 ¹ METRO acts on decode steps and needs the vLLM integration's METRO decode-routing fixes. In vLLM it helps only at small decode batches: on DeepSeek-V3 EP8 (H20) with 64 redundant experts it lowered TPOT by 4.4% at 1 request per rank and raised it from 16 requests per rank. See [vLLM](#vllm).
 
 ² Needs the framework hooks in [Waterfill tile mode](#waterfill-tile-mode-decode).
@@ -75,13 +93,15 @@ Placement is recorded once per dataset. **Same-domain** serves the dataset its p
 
 Each workload used 1,000 prompts with ~1K-token inputs, concurrency 256, and `max_tokens=1` (prefill-only); values are the median of three measured rounds.
 
+The Waterfill rows were measured with `local` + `all`, the default at the time; see [Waterfill options](#waterfill-options) for the current default.
+
 ## Quick Start
 
 GPU kernels additionally require a compatible NVIDIA GPU and CUDA toolchain.
 
 | Dependency | Required version |
 |:---|:---|
-| Python | ≥ 3.10 |
+| Python | ≥ 3.11 |
 | PyTorch (`torch`) | ≥ 2.5 |
 | Triton (`triton`) | ≥ 3.0 |
 | TVM FFI (`apache-tvm-ffi`) | ≥ 0.1.0 |
@@ -161,7 +181,7 @@ LPLB requires redundant replicas (`--ep-num-redundant-experts > 0`) and a record
 
 #### Waterfill tile mode (decode)
 
-A grouped GEMM pays for whole `BLOCK_M`-row tiles, so in decode a rank's MoE time follows its tiles, not its rows. `tile_rows` > 1 (policy metadata or `EVENMOE_WATERFILL_TILE_ROWS`; the default 1 is row-level Waterfill, unchanged) makes Waterfill place the shared-expert rows in whole tiles of a plan every rank computes from the exchanged per-expert counts (NVLink P2P in one node, else the framework all-reduce); `tile_rho` / `EVENMOE_WATERFILL_TILE_RHO` (1.5) weighs a tile's worth of rows against a tile. Enable it for decode with the DeepEP or MegaMoE backend and set `tile_rows` to the MoE kernel's tile: 64 for DeepGEMM's masked grouped GEMM and MegaMoE on SM90; a framework may also pass its kernel's `BLOCK_M` per call in `RoutingRequest.metadata["tile_rows"]`. It requires every EP rank to make every routing call (an idle rank routes an empty batch), at most 32 EP ranks, and no two-batch overlap; it composes with `static` and `lplb`, not with UltraEP.
+A grouped GEMM pays for whole `BLOCK_M`-row tiles, so in decode a rank's MoE time follows its tiles, not its rows. `tile_rows` > 1 (policy metadata or `EVENMOE_WATERFILL_TILE_ROWS`; the default 1 is row-level Waterfill, unchanged) makes Waterfill place the shared-expert rows in whole tiles of a plan every rank computes from the exchanged per-expert counts (NVLink P2P in one node, else the framework all-reduce); `tile_rho` / `EVENMOE_WATERFILL_TILE_RHO` (1.5) weighs a tile's worth of rows against a tile. Enable it for decode with the DeepEP or MegaMoE backend and set `tile_rows` to the MoE kernel's tile: 64 for DeepGEMM's masked grouped GEMM and MegaMoE on SM90; a framework may also pass its kernel's `BLOCK_M` per call in `RoutingRequest.metadata["tile_rows"]`. It requires every EP rank to make every routing call (an idle rank routes an empty batch), at most 32 EP ranks, and no two-batch overlap; it composes with `static` and `lplb`, not with UltraEP. `WATERFILL_LOAD_VIEW` and `WATERFILL_CANDIDATES` do not apply to it: it exchanges the counts itself and may place a shared row on any rank.
 
 ### vLLM
 

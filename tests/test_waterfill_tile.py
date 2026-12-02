@@ -96,29 +96,41 @@ def test_failed_exchange_keeps_rows_local():
 # --------------------------------------------------- spec, knobs, composition
 
 
-def test_tile_rows_one_is_todays_waterfill(monkeypatch):
+def _without_builders(spec):
+    """``spec`` with its router builders (fresh ``partial`` objects) blanked, for ``==``."""
+
+    fallback = spec.fallback and replace(spec.fallback, build_router=None)
+    return replace(spec, build_router=None, fallback=fallback)
+
+
+@pytest.mark.parametrize("load_view", ["global", "local"])
+@pytest.mark.parametrize("candidates", ["routed", "all"])
+def test_tile_rows_one_is_todays_waterfill(monkeypatch, load_view, candidates):
     monkeypatch.delenv("EVENMOE_WATERFILL_TILE_ROWS", raising=False)
-    base = replace(ROUTING_POLICY, configure=None)
-    assert ROUTING_POLICY.resolve(RoutingPolicyConfig("waterfill")) == base
-    assert ROUTING_POLICY.resolve(RoutingPolicyConfig("waterfill", metadata={"tile_rows": 1})) == base
+    monkeypatch.setenv("WATERFILL_LOAD_VIEW", load_view)
+    monkeypatch.setenv("WATERFILL_CANDIDATES", candidates)
+    default = ROUTING_POLICY.resolve(RoutingPolicyConfig("waterfill"))
+    one = ROUTING_POLICY.resolve(RoutingPolicyConfig("waterfill", metadata={"tile_rows": 1}))
+    assert _without_builders(one) == _without_builders(default)
+    assert default.rank_load == load_view
     caps = RoutingPipeline.from_value("waterfill").capabilities
     assert caps.supported_a2a_backends == ("deepep", "megamoe") and caps.supports_concurrent_microbatches
     lb = MoELoadBalancer.from_algorithm("waterfill", ep_size=R, source_rank=0, experts_per_rank=PER)
-    assert lb._routing_policies["waterfill"].tile_mode is None
+    router = lb._routing_policies["waterfill"]
+    assert router.tile_mode is None and router.candidates == candidates
 
 
 @cuda
 @pytest.mark.parametrize("dynamic", [False, True])
-def test_tile_rows_one_routes_exactly_like_the_row_kernel(dynamic):
-    from evenmoe.kernels.ops.waterfill import waterfill_select
-
+@pytest.mark.parametrize("candidates", ["routed", "all"])
+def test_tile_rows_one_routes_exactly_like_the_row_kernel(dynamic, candidates):
     g = torch.Generator().manual_seed(5)
     for trial in range(10):
         n = int(torch.randint(1, 200, (1,), generator=g))
         ids = torch.randint(-1, P, (n, K), generator=g).cuda()
         routed = torch.bincount(ids[ids >= 0] // PER, minlength=R).to(torch.int64)
         active = torch.randint(0, 64, (R,), generator=g).cuda() if dynamic else None
-        router = WaterfillL2Router(source_rank=trial % R, world_size=R, experts_per_rank=PER, tile=TileConfig(1))
+        geometry = {"source_rank": trial % R, "world_size": R, "experts_per_rank": PER, "candidates": candidates}
         req = RoutingRequest(
             layer_id=0,
             logical_topk_ids=ids,
@@ -128,18 +140,10 @@ def test_tile_rows_one_routes_exactly_like_the_row_kernel(dynamic):
             active_rank_token_count=active,
             metadata={"tile_rows": 64},  # ignored without tile mode
         )
-        dec = router.route_tokens(req, RoutingPolicyConfig("waterfill"))
-        want = waterfill_select(
-            rank_load=routed if active is None else routed + active,
-            routed_load=routed,
-            topk_ids=ids,
-            allow_all_ranks=active is None,
-            source_rank=trial % R,
-            local_preference=1.1,
-            world_size=R,
-            experts_per_rank=PER,
-        )
-        assert torch.equal(dec.shared_expert_rank, want)
+        policy = RoutingPolicyConfig("waterfill")
+        dec = WaterfillL2Router(**geometry, tile=TileConfig(1)).route_tokens(req, policy)
+        want = WaterfillL2Router(**geometry).route_tokens(req, policy)
+        assert torch.equal(dec.shared_expert_rank, want.shared_expert_rank)
 
 
 def test_tile_mode_capabilities_knobs_and_composition(monkeypatch):
@@ -155,15 +159,17 @@ def test_tile_mode_capabilities_knobs_and_composition(monkeypatch):
         RoutingPipeline.from_value("ultraep+waterfill")
     lb = MoELoadBalancer.from_algorithm("waterfill", ep_size=R, source_rank=1, experts_per_rank=PER)
     assert lb._routing_policies["waterfill"].tile_mode.config == TileConfig(24, 1.25)
-    assert ROUTING_POLICY.resolve(RoutingPolicyConfig("waterfill", metadata={"tile_rows": 1})).rank_load == "local"
+    assert ROUTING_POLICY.resolve(RoutingPolicyConfig("waterfill", metadata={"tile_rows": 1})).rank_load == "global"
 
 
 def test_tile_mode_config_errors(monkeypatch):
     tiled = {"tile_rows": 64}
-    monkeypatch.setenv("WATERFILL_USE_GLOBAL_LOAD", "1")
-    with pytest.raises(ValueError, match="WATERFILL_USE_GLOBAL_LOAD"):
-        ROUTING_POLICY.resolve(RoutingPolicyConfig("waterfill", metadata=tiled))
-    monkeypatch.delenv("WATERFILL_USE_GLOBAL_LOAD")
+    # The row-level options do not apply to tile mode.
+    monkeypatch.setenv("WATERFILL_LOAD_VIEW", "local")
+    monkeypatch.setenv("WATERFILL_CANDIDATES", "all")
+    assert ROUTING_POLICY.resolve(RoutingPolicyConfig("waterfill", metadata=tiled)).rank_load is None
+    monkeypatch.delenv("WATERFILL_LOAD_VIEW")
+    monkeypatch.delenv("WATERFILL_CANDIDATES")
     with pytest.raises(ValueError, match="stages"):
         ROUTING_POLICY.resolve(RoutingPolicyConfig("waterfill", enabled_stages=frozenset({"decode"}), metadata=tiled))
     for bad in (0, -8, "x", 2.5, True):

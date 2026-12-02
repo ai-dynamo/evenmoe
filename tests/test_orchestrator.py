@@ -21,7 +21,16 @@ from evenmoe import (
     RoutingRequest,
     RoutingStage,
 )
+from evenmoe.core.policy import A2A_DEEPEP, A2A_MEGAMOE
 from evenmoe.kernels.ops.counting import count_routed_per_rank
+
+
+@pytest.fixture(autouse=True)
+def _local_waterfill(monkeypatch):
+    """Most tests here exercise the rank-load counter, which is the local view;
+    the tests of the global default unset this."""
+    monkeypatch.setenv("WATERFILL_LOAD_VIEW", "local")
+    monkeypatch.delenv("WATERFILL_CANDIDATES", raising=False)
 
 
 def _placement() -> PlacementSnapshot:
@@ -147,6 +156,108 @@ def test_configured_placement_policy_is_the_default_and_request_can_override_it(
 
     assert deepseek.seen_policy.name == "deepseek"
     assert auto.seen_policy.name == "auto"
+
+
+class _TwoRankCollectives:
+    """Rank 0 of a two-rank EP group whose peer routed one token to expert 1."""
+
+    rank = 0
+    world_size = 2
+
+    def __init__(self):
+        self.payloads = []
+
+    def all_reduce_sum(self, payload):
+        self.payloads.append(payload.clone())
+        peer = torch.zeros_like(payload)
+        # The EP-wide sum is one [experts] row; the per-source-rank payload
+        # holds a row per rank, and the peer fills row 1.
+        peer.view(-1, 2)[-1] = torch.tensor([0, 1], dtype=payload.dtype)
+        return payload + peer
+
+
+class _LayerPlanner:
+    _PLAN = PlacementPlan(
+        physical_to_logical_map=torch.tensor([[0, 1, 0, 1]]),
+        logical_to_all_physical_map=torch.tensor([[[0, 2], [1, 3]]]),
+        logical_to_physical_count=torch.tensor([[2, 2]]),
+    )
+
+    def __init__(self, logical_count):
+        self.logical_count = logical_count
+        self.requests = []
+
+    def plan(self, request):
+        self.requests.append(request)
+        return self._PLAN
+
+
+def _layer_request(policy="disabled", logical_count=None) -> PlacementRequest:
+    return PlacementRequest(
+        stats=PlacementStats(logical_count=logical_count),
+        topology=PlacementTopology(
+            num_physical_experts=4, num_local_physical_experts=2, num_groups=1, num_nodes=1
+        ),
+        policy=policy,
+    )
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize(
+    "view, payloads, expected",
+    [
+        # This rank fills only its own row of one flat payload.
+        ("per_source_rank", [[2, 1, 0, 0]], [[[2, 1]], [[0, 1]]]),
+        # Only this rank's [experts] vector goes over the wire.
+        ("global", [[2, 1]], [[[2, 2]]]),
+    ],
+)
+def test_layer_placement_combines_counts_in_the_view_the_policy_declares(view, payloads, expected):
+    planner = _LayerPlanner(view)
+    collectives = _TwoRankCollectives()
+    mlb = MoELoadBalancer(placement_planners={"custom": planner}, collectives=collectives)
+
+    plan = mlb.plan_layer_placement(
+        _layer_request("custom"), torch.tensor([2, 1], dtype=torch.int32)
+    )
+
+    assert plan is _LayerPlanner._PLAN
+    assert [p.tolist() for p in collectives.payloads] == payloads
+    (request,) = planner.requests
+    assert request.policy.name == "custom"
+    assert request.stats.logical_count.tolist() == expected
+
+
+@pytest.mark.unit
+def test_layer_placement_falls_back_to_the_configured_policy_and_replaces_stats():
+    configured = _LayerPlanner("per_source_rank")
+    other = _LayerPlanner("global")
+    mlb = MoELoadBalancer(
+        placement_planners={"configured": configured, "other": other},
+        placement_policy="configured",
+        collectives=_TwoRankCollectives(),
+    )
+
+    mlb.plan_layer_placement(
+        _layer_request(logical_count=torch.ones((1, 1, 2))), torch.tensor([2, 1])
+    )
+
+    (request,) = configured.requests
+    assert request.policy.name == "configured"
+    # The configured policy's view decides the combination; stale stats are dropped.
+    assert request.stats.logical_count.tolist() == [[[2, 1]], [[0, 1]]]
+    assert other.requests == []
+
+
+@pytest.mark.unit
+def test_layer_placement_rejects_bad_counts_and_a_disabled_policy():
+    mlb = MoELoadBalancer(collectives=_TwoRankCollectives())
+    with pytest.raises(ValueError, match="1-D"):
+        mlb.plan_layer_placement(_layer_request("deepseek"), torch.ones((1, 2)))
+    with pytest.raises(ValueError, match="more logical experts"):
+        mlb.plan_layer_placement(_layer_request("deepseek"), torch.ones(5))
+    with pytest.raises(ValueError, match="disabled"):
+        mlb.plan_layer_placement(_layer_request(), torch.ones(2))
 
 
 @pytest.mark.unit
@@ -286,8 +397,8 @@ def test_default_rank_counter_resolves_routing_metadata(rank_map_kind):
 
 
 @pytest.mark.unit
-def test_global_waterfill_packs_rank_and_active_load_into_one_collective(monkeypatch):
-    monkeypatch.setenv("WATERFILL_USE_GLOBAL_LOAD", "1")
+def test_default_waterfill_packs_rank_and_active_load_into_one_collective(monkeypatch):
+    monkeypatch.delenv("WATERFILL_LOAD_VIEW")
     calls = []
     shared = _SharedRouter(calls)
     collectives = _RecordingCollectives(torch.tensor([1, 1, 0, 3]))
@@ -320,13 +431,12 @@ def test_global_waterfill_packs_rank_and_active_load_into_one_collective(monkeyp
 
 
 @pytest.mark.unit
-def test_global_rank_load_follows_the_policy_declaration_not_its_name(monkeypatch):
+def test_global_rank_load_follows_the_policy_declaration_not_its_name():
     """The orchestrator issues the rank-load collective for whichever policy
     declares ``rank_load="global"``; it never keys off the policy's name."""
     from evenmoe.core.policy import PolicyRegistry, RoutingPolicySpec
     from evenmoe.policies.registry import builtin_registry
 
-    monkeypatch.delenv("WATERFILL_USE_GLOBAL_LOAD", raising=False)
     calls = []
     shared = _SharedRouter(calls)
     collectives = _RecordingCollectives(torch.tensor([1, 1, 0, 3]))
@@ -754,3 +864,41 @@ def test_lplb_local_count_does_not_change_other_count_consumers(monkeypatch):
 
     assert torch.equal(router.seen_count, torch.tensor([5.0, 8.0]))
     assert len(collectives.payloads) == 1
+
+
+def _waterfill_step(mlb):
+    return mlb.routing_pipeline.spec_for("waterfill")
+
+
+@pytest.mark.unit
+def test_from_algorithm_keeps_global_waterfill_with_collectives_on_deepep(monkeypatch, caplog):
+    monkeypatch.delenv("WATERFILL_LOAD_VIEW")
+    with caplog.at_level("WARNING"):
+        mlb = MoELoadBalancer.from_algorithm(
+            "waterfill", ep_size=2, source_rank=0, experts_per_rank=2,
+            collectives=_RecordingCollectives(torch.zeros(4)), a2a_backend=A2A_DEEPEP,
+        )
+
+    assert _waterfill_step(mlb).rank_load == "global"
+    assert not caplog.records
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize(
+    ("collectives", "a2a_backend", "reason"),
+    [(None, A2A_DEEPEP, "no RoutingCollectives"), ("given", A2A_MEGAMOE, "MegaMoE")],
+)
+def test_from_algorithm_falls_back_to_local_waterfill_where_the_collective_is_unsafe(
+    monkeypatch, caplog, collectives, a2a_backend, reason
+):
+    monkeypatch.delenv("WATERFILL_LOAD_VIEW")
+    if collectives == "given":
+        collectives = _RecordingCollectives(torch.zeros(4))
+    with caplog.at_level("WARNING"):
+        mlb = MoELoadBalancer.from_algorithm(
+            "waterfill", ep_size=2, source_rank=0, experts_per_rank=2,
+            collectives=collectives, a2a_backend=a2a_backend,
+        )
+
+    assert _waterfill_step(mlb).rank_load == "local"
+    assert [r.getMessage() for r in caplog.records if reason in r.getMessage()]

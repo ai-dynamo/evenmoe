@@ -5,33 +5,31 @@
 
 The algorithm is a degenerate L2 case: it does not modify the routed top-k
 (which already lives in physical-id space after the preceding replica router),
-and only decides which EP rank receives each token's shared expert. The two
-load views are distinguished by whether
-``RoutingRequest.active_rank_token_count`` is provided:
+and only decides which EP rank receives each token's shared expert. Two
+independent options shape it, set with ``WATERFILL_LOAD_VIEW`` /
+``WATERFILL_CANDIDATES``:
 
-- Local-load Waterfill (``waterfill``, no EP all-reduce): the orchestrator passes
-  ``routed_rank_load = local_routed
-  counts`` and ``active_rank_token_count = None``. The kernel sees
-  ``rank_load == routed_load`` and derives ``target_total`` from their sum.
-  ``ALLOW_ALL_RANKS=True`` (caller asserts every rank is a valid shared-expert
-  destination because EPLB already balances routed load).
+- ``load_view``: ``global`` (default) balances against the EP-wide routed
+  load plus every rank's token count, which the orchestrator gathers with one
+  all-reduce per MoE layer; ``local`` uses this rank's own routed load and no
+  collective. ``global`` falls back to ``local`` with a warning where the
+  collective is unsafe (after LPLB, without collectives, on MegaMoE).
+- ``candidates``: ``routed`` (default) keeps the shared row on the source
+  rank or a rank the token's routed experts already go to; ``all`` allows
+  any rank.
 
-- Collective-backed Waterfill (``WATERFILL_USE_GLOBAL_LOAD=1``): the orchestrator passes
-  ``routed_rank_load`` (post-AR
-  global routed counts) and ``active_rank_token_count`` (post-AR per-rank
-  active token counts). The kernel uses ``rank_load = routed + active`` for
-  scoring and ``routed_load = routed`` for ``total_tokens`` derivation. The
-  candidate set is always restricted to ``token's routed ranks ∪ source``
-  (``ALLOW_ALL_RANKS=False``) — this is conservative (loses the "fully
-  balanced → all-ranks" optimization the PR's CPU-sync-bearing path enabled)
-  but eliminates the two GPU→CPU syncs per layer.
+``local`` + ``routed`` estimates the EP-wide view from this rank alone
+(routed load x W, plus this batch's rows on every rank). The uniform term
+cancels in the kernel's weights, so they are W times the ``local`` + ``all``
+weights; only the candidate set differs. Every path is sync-free.
 
 Tile mode (``tile_rows`` > 1, from metadata or ``EVENMOE_WATERFILL_TILE_ROWS``;
 ``tile_rho`` / ``EVENMOE_WATERFILL_TILE_RHO``; a request may carry its kernel's
 tile in ``metadata["tile_rows"]``): place the shared rows in whole GEMM tiles of
 a plan every rank computes from the exchanged per-expert counts
-(:mod:`evenmoe.kernels.tile_waterfill`). Every EP rank must make every routing
-call, idle ranks included (with an empty batch).
+(:mod:`evenmoe.kernels.tile_waterfill`). It replaces both options above: it
+exchanges the counts itself and may place a shared row on any rank. Every EP
+rank must make every routing call, idle ranks included (with an empty batch).
 """
 
 from __future__ import annotations
@@ -57,6 +55,23 @@ from evenmoe.core.types import (
 from evenmoe.kernels.ops.waterfill import waterfill_select
 
 logger = logging.getLogger(__name__)
+
+# option -> (environment variable, allowed values, the first being the default)
+_OPTIONS = {
+    "load_view": ("WATERFILL_LOAD_VIEW", ("global", "local")),
+    "candidates": ("WATERFILL_CANDIDATES", ("routed", "all")),
+}
+
+
+def waterfill_option(option: str) -> str:
+    """The option's environment variable, else its default."""
+
+    env, allowed = _OPTIONS[option]
+    value = os.environ.get(env) or allowed[0]
+    choice = str(value).strip().lower()
+    if choice not in allowed:
+        raise ValueError(f"Waterfill {option}={value!r} is not one of {', '.join(allowed)}.")
+    return choice
 
 
 @dataclass(frozen=True)
@@ -111,6 +126,7 @@ class WaterfillL2Router(TokenRouter):
         local_preference: float = 1.1,
         world_size: int,
         experts_per_rank: int,
+        candidates: str = "routed",
         tile: TileConfig | None = None,
         process_group: Any = None,
         collectives: RoutingCollectives | None = None,
@@ -129,6 +145,9 @@ class WaterfillL2Router(TokenRouter):
         self.local_preference = local_preference
         self.world_size = world_size
         self.experts_per_rank = experts_per_rank
+        if candidates not in _OPTIONS["candidates"][1]:
+            raise ValueError(f"WaterfillL2Router.candidates={candidates!r} is not routed or all.")
+        self.candidates = candidates
         self.tile_mode = (
             _TileWaterfill(tile, source_rank, world_size, experts_per_rank, process_group, collectives)
             if tile is not None and tile.tile_rows > 1
@@ -175,18 +194,18 @@ class WaterfillL2Router(TokenRouter):
                 metadata={"policy": policy.name, "empty": True},
             )
 
-        # Both paths are sync-free: routed_load is always pure routed counts
-        # (used by the kernel to derive total_tokens internally). rank_load is
-        # the effective load used for scoring (= routed in static; routed+active
-        # in dynamic — a single elementwise add, no .item()).
-        if active is None:
-            rank_load = routed
-            routed_load = routed
-            allow_all_ranks = True
-        else:
+        allow_all_ranks = self.candidates == "all"
+        if active is not None:
+            # Global view: rank_load scores, routed_load sets the fill level.
             rank_load = routed + active
             routed_load = routed
-            allow_all_ranks = False
+        elif allow_all_ranks:
+            rank_load = routed
+            routed_load = routed
+        else:
+            # Local view estimate: this rank's load stands in for every rank's.
+            routed_load = routed.to(torch.int64) * self.world_size
+            rank_load = routed_load + int(topk_ids.shape[0])
 
         chosen_rank = waterfill_select(
             rank_load=rank_load,
@@ -205,23 +224,25 @@ class WaterfillL2Router(TokenRouter):
             shared_expert_rank=chosen_rank,
             metadata={
                 "policy": policy.name,
+                "load_view": "local" if active is None else "global",
                 "allow_all_ranks": allow_all_ranks,
             },
         )
 
 
 def _configure(config: RoutingPolicyConfig) -> RoutingPolicySpec:
-    # TODO: Replace WATERFILL_USE_GLOBAL_LOAD with an explicit
-    # RoutingPolicyConfig option read from ``config``.
     tile = TileConfig.from_config(config)
     if tile.tile_rows > 1:
-        if os.environ.get("WATERFILL_USE_GLOBAL_LOAD", "0") == "1" or config.enabled_stages is not None:
+        if config.enabled_stages is not None:
             raise ValueError(
                 "waterfill tile_rows > 1 needs every EP rank in every routing call; it cannot be "
-                "combined with WATERFILL_USE_GLOBAL_LOAD=1 or restricted to some stages."
+                "restricted to some stages."
             )
+        # Tile mode exchanges the counts itself and may use any rank, so
+        # WATERFILL_LOAD_VIEW / WATERFILL_CANDIDATES do not apply to it.
         return replace(
             ROUTING_POLICY,
+            configure=None,
             rank_load=None,  # counts the routed physical ids itself
             requires_placement_state=True,  # the framework calls prepare_layer, which sets up P2P
             supported_a2a_backends=(A2A_DEEPEP, A2A_MEGAMOE),
@@ -229,19 +250,30 @@ def _configure(config: RoutingPolicyConfig) -> RoutingPolicySpec:
             supports_concurrent_microbatches=False,  # one P2P epoch per process
             build_router=partial(_build_router, tile=tile),
         )
-    if os.environ.get("WATERFILL_USE_GLOBAL_LOAD", "0") == "1":
-        # Global Waterfill cannot follow LPLB yet: all ranks are not guaranteed
-        # to enter the second collective.
-        return replace(ROUTING_POLICY, rank_load="global", incompatible_with=frozenset({"lplb"}))
-    return ROUTING_POLICY
+    # TODO: read load_view / candidates from ``config`` once a deployment can pass them.
+    local = replace(
+        ROUTING_POLICY,
+        configure=None,
+        build_router=partial(_build_router, candidates=waterfill_option("candidates")),
+    )
+    if waterfill_option("load_view") == "local":
+        return local
+    # Not every rank is guaranteed to enter LPLB's collective, so a second
+    # one after it could hang.
+    return replace(
+        local, rank_load="global", incompatible_with=frozenset({"lplb"}), fallback=local
+    )
 
 
-def _build_router(context: RouterBuildContext, tile: TileConfig | None = None) -> WaterfillL2Router:
+def _build_router(
+    context: RouterBuildContext, candidates: str | None = None, tile: TileConfig | None = None
+) -> WaterfillL2Router:
     collectives: Any = context.options.get("ep_collectives")  # the framework's RoutingCollectives
     return WaterfillL2Router(
         source_rank=context.source_rank,
         world_size=context.ep_size,
         experts_per_rank=context.experts_per_rank,
+        candidates=candidates or waterfill_option("candidates"),
         tile=tile,
         process_group=getattr(collectives, "device_group", None),
         collectives=collectives,
