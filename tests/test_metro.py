@@ -14,6 +14,7 @@ from evenmoe import (
     RoutingStage,
 )
 from evenmoe.kernels.ops.metro import (
+    REPAIR_MOVES,
     metro_assign_reference,
     metro_route,
     metro_workspace,
@@ -59,7 +60,7 @@ def _placement(p2l=_P2L, candidates=_CANDIDATES, *, layer_id=0, device="cpu", de
     )
 
 
-def _reference(counts, tables: MetroTables):
+def _reference(counts, tables: MetroTables, moves=REPAIR_MOVES):
     return metro_assign_reference(
         counts,
         tables.default_physical,
@@ -67,6 +68,7 @@ def _reference(counts, tables: MetroTables):
         tables.rep_logical,
         tables.rep_phys,
         tables.num_replicated,
+        moves,
     )
 
 
@@ -129,6 +131,20 @@ def test_reference_greedy(counts, chosen):
     tables = build_metro_tables(torch.tensor(_P2L), 4, 2)
 
     assert _reference(torch.tensor(counts), tables).tolist() == chosen
+
+
+@pytest.mark.unit
+def test_repair_moves_through_a_middle_rank():
+    # Rank 0 holds [1, 2], rank 1 [2, 0] and rank 2 [0, 0]. The greedy sends
+    # logical 0 to rank 1 and logical 2 to rank 0: loads [2, 1, 0]. No expert on
+    # rank 0 has a copy on rank 2, so 2 moves to rank 1 and 0 moves on to rank 2.
+    tables = build_metro_tables(torch.tensor([1, 2, 2, 0, 0, 0]), 3, 3)
+    counts = torch.ones(3)
+
+    assert _reference(counts, tables, moves=0).tolist() == [3, 0, 1]
+    assert _reference(counts, tables).tolist() == [4, 0, 2]
+    ids = torch.tensor([[0, 1], [2, 0]])
+    assert metro_route(ids, counts, **tables.operands()).tolist() == [[4, 0], [2, 4]]
 
 
 @pytest.mark.unit
@@ -369,19 +385,30 @@ def _random_placement(num_logical, num_ranks, redundant, generator, device):
 @pytest.mark.integration
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="requires a CUDA device")
 @pytest.mark.parametrize(
-    ("num_ranks", "redundant"),
-    [(8, 8), (8, 32), (8, 64), (8, 96), (64, 64), (72, 144), (128, 128)],
+    ("num_logical", "num_ranks", "redundant"),
+    [
+        (256, 8, 8),
+        (256, 8, 32),
+        (256, 8, 64),
+        (256, 8, 96),
+        (256, 64, 64),
+        (256, 72, 144),
+        (256, 128, 128),
+        (384, 8, 64),
+        (384, 32, 96),
+        (512, 16, 64),
+    ],
 )
-def test_cuda_kernel_matches_reference(num_ranks, redundant):
-    generator = torch.Generator().manual_seed(num_ranks * 1000 + redundant)
-    p2l, _ = _random_placement(256, num_ranks, redundant, generator, "cuda")
-    tables = build_metro_tables(p2l, 256, num_ranks)
+def test_cuda_kernel_matches_reference(num_logical, num_ranks, redundant):
+    generator = torch.Generator().manual_seed((num_logical - 256) * 100000 + num_ranks * 1000 + redundant)
+    p2l, _ = _random_placement(num_logical, num_ranks, redundant, generator, "cuda")
+    tables = build_metro_tables(p2l, num_logical, num_ranks)
     for num_tokens in (0, 1, 4, 64, 300):
-        ids = torch.randint(-1, 256, (num_tokens, 8), generator=generator, dtype=torch.int32)
-        counts = torch.bincount(ids[ids >= 0].long(), minlength=256).float()
-        counts *= torch.rand(256, generator=generator) > 0.3
-        expected = _reference(counts, tables)
+        ids = torch.randint(-1, num_logical, (num_tokens, 8), generator=generator, dtype=torch.int32)
+        counts = torch.bincount(ids[ids >= 0].long(), minlength=num_logical).float()
+        counts *= torch.rand(num_logical, generator=generator) > 0.3
         valid = ids >= 0
+        expected = _reference(counts, tables)
         want = torch.where(valid, expected[ids.clamp(min=0).long()], -1)
         for out_dtype in (torch.int64, torch.int32):
             got = metro_route(ids.cuda(), counts.cuda(), **tables.operands(), out_dtype=out_dtype)
