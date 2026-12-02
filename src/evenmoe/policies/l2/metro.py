@@ -41,7 +41,6 @@ from evenmoe.core.types import (
 )
 from evenmoe.kernels.ops.metro import (
     MAX_RANKS,
-    REPAIR_MOVES,
     metro_mask_words,
     metro_route,
     metro_workspace,
@@ -273,7 +272,6 @@ class MetroL2Router(TokenRouter):
             num_token_non_padded=token_count if isinstance(token_count, Tensor) else None,
             workspace=state.workspace,
             out_dtype=out_dtype,
-            moves=REPAIR_MOVES,
         )
         return RoutingDecision(
             routed_physical_topk_ids=physical,

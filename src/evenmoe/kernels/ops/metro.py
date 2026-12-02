@@ -20,7 +20,7 @@ possible. Given the EP-summed per-logical token count:
    experts has a copy on ``dst``, or through one ``mid`` rank: one expert moves
    ``src -> mid`` and another ``mid -> dst``, so only the two ends change load.
    Ties go to the lowest ``src``, ``dst``, ``mid`` and logical id. At most
-   ``moves`` (default 32) steps; each step lowers ``src`` and never raises the
+   :data:`REPAIR_MOVES` steps; each step lowers ``src`` and never raises the
    busiest rank. Repair runs on up to 32 EP ranks; larger layouts keep the
    greedy assignment.
 5. Every routed ``(token, slot)`` of logical ``l`` maps to the chosen copy.
@@ -96,7 +96,7 @@ def metro_assign_reference(
 ) -> Tensor:
     """Host oracle: ``[L]`` int64 chosen physical id per logical expert.
 
-    It reads the holding ranks off ``rep_phys`` rather than ``rep_mask``, so it
+    ``moves`` caps the repair steps (0 gives the plain greedy). It reads the holding ranks off ``rep_phys`` rather than ``rep_mask``, so it
     also checks the masks the kernel uses.
     """
 
@@ -216,7 +216,9 @@ def _rebuild_edges(edges, x, rank, placed, holders, lanes):
 
 
 @triton.jit
-def _metro_repair(load, rank, placed, holders, rs, lanes, bound, moves, G_PAD: tl.constexpr):
+def _metro_repair(
+    load, rank, placed, holders, rs, lanes, bound, MOVES: tl.constexpr, G_PAD: tl.constexpr
+):
     """Repair steps of the module docstring on the greedy's ``rank`` per row.
 
     ``holders`` is each row's rank bitmask (one word: at most 32 ranks).
@@ -229,7 +231,7 @@ def _metro_repair(load, rank, placed, holders, rs, lanes, bound, moves, G_PAD: t
     on_rank = placed[:, None] & (rank[:, None] == lanes[None, :])
     edges = tl.reduce(tl.where(on_rank, holders[:, None], 0), 0, _bit_or) & ~bit
     step = 0
-    go = (tl.max(load, axis=0) > bound) & (moves > 0)
+    go = tl.max(load, axis=0) > bound
     while go:
         via = ((edges[:, None] >> lanes[None, :]) & 1) != 0
         reach = edges | (tl.reduce(tl.where(via, edges[None, :], 0), 1, _bit_or) & ~bit)
@@ -263,7 +265,7 @@ def _metro_repair(load, rank, placed, holders, rs, lanes, bound, moves, G_PAD: t
         edges = _rebuild_edges(edges, mid, rank, placed, holders, lanes)
         edges = _rebuild_edges(edges, dst, rank, placed, holders, lanes)
         step += 1
-        go = found & (step < moves) & (tl.max(load, axis=0) > bound)
+        go = found & (step < MOVES) & (tl.max(load, axis=0) > bound)
     return rank
 
 
@@ -281,10 +283,9 @@ def _metro_route_kernel(
     num_replicated_ptr,
     num_token_non_padded_ptr,
     n_total,
-    moves,
     TOPK: tl.constexpr,
     HAS_GATE: tl.constexpr,
-    REPAIR: tl.constexpr,
+    MOVES: tl.constexpr,
     NUM_LOGICAL: tl.constexpr,
     L_PAD: tl.constexpr,
     NUM_RANKS: tl.constexpr,
@@ -329,11 +330,11 @@ def _metro_route_kernel(
         WORDS,
     )
     placed = rep_active & (rank >= 0)
-    if REPAIR:
+    if MOVES > 0:
         num_active = tl.sum(active.to(tl.int32), axis=0)
         bound = tl.maximum((num_active + NUM_RANKS - 1) // NUM_RANKS, tl.max(fixed, axis=0))
         load = fixed + tl.histogram(rank, G_PAD, mask=placed)
-        rank = _metro_repair(load, rank, placed, mask0, rs, lanes, bound, moves, G_PAD)
+        rank = _metro_repair(load, rank, placed, mask0, rs, lanes, bound, MOVES, G_PAD)
     physical = tl.load(
         rep_phys_ptr + rs * NUM_RANKS + tl.where(placed, rank, 0), mask=placed, other=-1
     )
@@ -370,7 +371,6 @@ def metro_route(
     num_token_non_padded: Tensor | None = None,
     workspace: Tensor | None = None,
     out_dtype: torch.dtype = torch.int64,
-    moves: int = REPAIR_MOVES,
 ) -> Tensor:
     """Map logical TopK ids to the METRO-chosen physical copies.
 
@@ -379,8 +379,8 @@ def metro_route(
     ``num_token_non_padded`` (a one-element int tensor) come back as -1. On
     CUDA the assignment and the mapping run in one launch. Table shapes are
     described in the module docstring; ``L``, ``G`` and ``C`` are read off them.
-    ``moves`` caps the repair steps; 0 keeps the greedy assignment, as does an
-    EP size above :data:`REPAIR_MAX_RANKS`.
+    Repair runs at most :data:`REPAIR_MOVES` steps, and only on up to
+    :data:`REPAIR_MAX_RANKS` EP ranks.
     """
 
     num_logical = int(default_physical.numel())
@@ -394,8 +394,6 @@ def metro_route(
         )
     if counts.shape != (num_logical,):
         raise ValueError(f"counts must have shape [{num_logical}], got {tuple(counts.shape)}.")
-    if moves < 0:
-        raise ValueError(f"moves must be non-negative, got {moves}.")
     if workspace is not None:
         numel = metro_workspace_numel(num_logical, num_ranks, capacity)
         if (
@@ -410,7 +408,7 @@ def metro_route(
             )
     if not logical_topk_ids.is_cuda:
         chosen = metro_assign_reference(
-            counts, default_physical, single_rank, rep_logical, rep_phys, num_replicated, moves
+            counts, default_physical, single_rank, rep_logical, rep_phys, num_replicated
         )
         return _route_host(logical_topk_ids, chosen, num_token_non_padded, out_dtype)
 
@@ -437,10 +435,9 @@ def metro_route(
         num_replicated,
         num_token_non_padded if has_gate else num_replicated,
         flat.numel(),
-        moves,
         TOPK=int(logical_topk_ids.shape[-1]) if logical_topk_ids.dim() > 1 else 1,
         HAS_GATE=has_gate,
-        REPAIR=num_ranks <= REPAIR_MAX_RANKS,
+        MOVES=REPAIR_MOVES if num_ranks <= REPAIR_MAX_RANKS else 0,
         NUM_LOGICAL=num_logical,
         L_PAD=triton.next_power_of_2(num_logical),
         NUM_RANKS=num_ranks,

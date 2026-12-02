@@ -145,7 +145,6 @@ def test_repair_moves_through_a_middle_rank():
     assert _reference(counts, tables).tolist() == [4, 0, 2]
     ids = torch.tensor([[0, 1], [2, 0]])
     assert metro_route(ids, counts, **tables.operands()).tolist() == [[4, 0], [2, 4]]
-    assert metro_route(ids, counts, **tables.operands(), moves=0).tolist() == [[3, 0], [1, 3]]
 
 
 @pytest.mark.unit
@@ -398,15 +397,12 @@ def test_cuda_kernel_matches_reference(num_ranks, redundant):
         counts = torch.bincount(ids[ids >= 0].long(), minlength=256).float()
         counts *= torch.rand(256, generator=generator) > 0.3
         valid = ids >= 0
-        for moves in (0, REPAIR_MOVES):
-            expected = _reference(counts, tables, moves)
-            want = torch.where(valid, expected[ids.clamp(min=0).long()], -1)
-            for out_dtype in (torch.int64, torch.int32):
-                got = metro_route(
-                    ids.cuda(), counts.cuda(), **tables.operands(), out_dtype=out_dtype, moves=moves
-                )
-                assert got.dtype == out_dtype
-                assert torch.equal(got.cpu().long(), want)
+        expected = _reference(counts, tables)
+        want = torch.where(valid, expected[ids.clamp(min=0).long()], -1)
+        for out_dtype in (torch.int64, torch.int32):
+            got = metro_route(ids.cuda(), counts.cuda(), **tables.operands(), out_dtype=out_dtype)
+            assert got.dtype == out_dtype
+            assert torch.equal(got.cpu().long(), want)
         if num_tokens:
             gate = torch.tensor(num_tokens // 2, dtype=torch.int32, device="cuda")
             got = metro_route(
