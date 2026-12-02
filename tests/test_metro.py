@@ -385,17 +385,28 @@ def _random_placement(num_logical, num_ranks, redundant, generator, device):
 @pytest.mark.integration
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="requires a CUDA device")
 @pytest.mark.parametrize(
-    ("num_ranks", "redundant"),
-    [(8, 8), (8, 32), (8, 64), (8, 96), (64, 64), (72, 144), (128, 128)],
+    ("num_logical", "num_ranks", "redundant"),
+    [
+        (256, 8, 8),
+        (256, 8, 32),
+        (256, 8, 64),
+        (256, 8, 96),
+        (256, 64, 64),
+        (256, 72, 144),
+        (256, 128, 128),
+        (384, 8, 64),
+        (384, 32, 96),
+        (512, 16, 64),
+    ],
 )
-def test_cuda_kernel_matches_reference(num_ranks, redundant):
-    generator = torch.Generator().manual_seed(num_ranks * 1000 + redundant)
-    p2l, _ = _random_placement(256, num_ranks, redundant, generator, "cuda")
-    tables = build_metro_tables(p2l, 256, num_ranks)
+def test_cuda_kernel_matches_reference(num_logical, num_ranks, redundant):
+    generator = torch.Generator().manual_seed((num_logical - 256) * 100000 + num_ranks * 1000 + redundant)
+    p2l, _ = _random_placement(num_logical, num_ranks, redundant, generator, "cuda")
+    tables = build_metro_tables(p2l, num_logical, num_ranks)
     for num_tokens in (0, 1, 4, 64, 300):
-        ids = torch.randint(-1, 256, (num_tokens, 8), generator=generator, dtype=torch.int32)
-        counts = torch.bincount(ids[ids >= 0].long(), minlength=256).float()
-        counts *= torch.rand(256, generator=generator) > 0.3
+        ids = torch.randint(-1, num_logical, (num_tokens, 8), generator=generator, dtype=torch.int32)
+        counts = torch.bincount(ids[ids >= 0].long(), minlength=num_logical).float()
+        counts *= torch.rand(num_logical, generator=generator) > 0.3
         valid = ids >= 0
         expected = _reference(counts, tables)
         want = torch.where(valid, expected[ids.clamp(min=0).long()], -1)
