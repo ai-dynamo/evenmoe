@@ -157,9 +157,12 @@ class WaterfillL2Router(TokenRouter):
         policy: RoutingPolicyConfig,
     ) -> RoutingDecision:
         if self.tile_mode is not None:
-            if self.tile_mode.ready():
-                return self.tile_mode.route(request, policy)
-            request = self.tile_mode.as_local_request(request)  # no P2P: local row-level Waterfill
+            ready = self.tile_mode.ready()
+            decision = self.tile_mode.route(request, policy) if ready else None
+            if decision is not None:
+                return decision
+            # No P2P, or this rank's stage is not enabled: local row-level Waterfill.
+            request = self.tile_mode.as_local_request(request, warn=not ready)
         topk_ids = request.routed_physical_topk_ids
         if topk_ids is None:
             raise ValueError("WaterfillL2Router requires routed_physical_topk_ids.")
@@ -232,16 +235,14 @@ def _configure(config: RoutingPolicyConfig) -> RoutingPolicySpec:
         build_router=partial(_build_router, candidates=waterfill_option("candidates")),
     )
     if tile_rows > 1:
-        if config.enabled_stages is not None:
-            raise ValueError(
-                "waterfill tile_rows > 1 needs every EP rank in every routing call; it cannot be "
-                "restricted to some stages."
-            )
         # Tile mode exchanges the counts itself and may use any rank, so
         # WATERFILL_LOAD_VIEW / WATERFILL_CANDIDATES do not apply to it. Where
         # its exchange is unsafe (after LPLB, without collectives, on MegaMoE)
         # or with UltraEP (not validated), it falls back to local row-level
-        # Waterfill.
+        # Waterfill. ``enabled_stages`` gates the plan, not the exchange: the
+        # router is called on every stage (``exchanges_counts``), and a call
+        # in which some rank with rows is outside the enabled stages keeps
+        # every rank's rows local.
         return replace(
             ROUTING_POLICY,
             configure=None,
@@ -315,12 +316,12 @@ class _TileWaterfill:
 
         return self.num_ranks == 1 or self.peer_exchange is not None
 
-    def as_local_request(self, request: RoutingRequest) -> RoutingRequest:
+    def as_local_request(self, request: RoutingRequest, *, warn: bool) -> RoutingRequest:
         """The request for local row-level Waterfill: this rank's routed load, no global view."""
 
         from evenmoe.kernels.ops.counting import count_routed_per_rank
 
-        if not self._warned:
+        if warn and not self._warned:
             self._warned = True
             logger.warning(
                 "waterfill tile mode: no NVLink P2P count exchange (%s), so it routes as local "
@@ -333,15 +334,32 @@ class _TileWaterfill:
         routed = count_routed_per_rank(physical, world_size=self.num_ranks, experts_per_rank=self.experts_per_rank)
         return replace(request, routed_rank_load=routed, active_rank_token_count=None)
 
-    def route(self, request: RoutingRequest, policy: RoutingPolicyConfig) -> RoutingDecision:
+    def route(self, request: RoutingRequest, policy: RoutingPolicyConfig) -> RoutingDecision | None:
+        """The tile plan, or None on a rank outside ``policy.enabled_stages``.
+
+        Every rank exchanges its counts on every call, so the exchange stays in
+        step whatever stage each rank is in. A rank outside the enabled stages
+        flags its row; if any rank with rows flags it, K2 keeps every rank's
+        rows local (always valid) and the flagged ranks route as local
+        row-level Waterfill instead (None). A rank with no rows (an idle DP
+        rank) does not veto the plan.
+        """
+
         from evenmoe.kernels.tile_waterfill import count_and_exchange, plan_and_assign
 
         physical = request.routed_physical_topk_ids
         if not isinstance(physical, Tensor):
             raise TypeError("waterfill tile mode requires routed_physical_topk_ids as a torch.Tensor.")
+        in_stage = policy.allows_stage(request.stage)
         rows, status = count_and_exchange(
-            physical, self.num_ranks * self.experts_per_rank, request.token_count, self.peer_exchange
+            physical,
+            self.num_ranks * self.experts_per_rank,
+            request.token_count,
+            self.peer_exchange,
+            keep_local=not in_stage,
         )
+        if not in_stage:
+            return None
         shared_rank = plan_and_assign(
             rows.view(self.num_ranks, -1),
             num_local_physical=self.experts_per_rank,

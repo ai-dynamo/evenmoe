@@ -148,8 +148,10 @@ class RoutingPolicySpec:
     unset skips it.
 
     ``exchanges_counts`` declares a router that runs its own EP-wide exchange
-    in every routing call, so every EP rank must make every call. It is unsafe
-    wherever the ``rank_load="global"`` collective is.
+    in every routing call, so every EP rank must make every call: the
+    orchestrator calls it on every stage and the router applies
+    ``enabled_stages`` itself. It is unsafe wherever the ``rank_load="global"``
+    collective is.
 
     ``fallback`` is the declaration to run instead when this one cannot: an
     ``incompatible_with`` policy is selected, or (for ``rank_load="global"`` or

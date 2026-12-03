@@ -7,7 +7,8 @@
 //
 // K1 twf_count_exchange: one CTA counts this rank's routed rows per physical
 //   expert into its payload row -- [0, P) counts of the first nv tokens, [P]
-//   nv, zero padding to W = round_up(P + 1, 4) -- and, with
+//   nv, [P + 1] keep-local flag (this rank's stage does not use the plan;
+//   ignored when nv = 0), zero padding to W = round_up(P + 2, 4) -- and, with
 //   peer buffers, all-gathers every rank's row over NVLink (protocol in
 //   evenmoe/kernels/p2p.py); without them it only writes the row. After
 //   kTwfMaxFailures consecutive timed-out or overwritten exchanges (a rank
@@ -23,8 +24,9 @@
 //   tiles, 2 = anyone. The resulting quotas cut all shared rows, interleaved
 //   round-robin by source rank (s0 row 0, s1 row 0, ..., s0 row 1, ...), in
 //   rank order, so every source spreads its rows over the receivers (balanced
-//   rank-pair messages under DeepEP). A failed exchange, or a cost beyond the
-//   25-bit key, keeps every row local, which is always valid.
+//   rank-pair messages under DeepEP). A failed exchange, a keep-local flag
+//   from any rank, or a cost beyond the 25-bit key keeps every row local,
+//   which is always valid.
 
 #pragma once
 
@@ -54,7 +56,7 @@ constexpr int64_t kTwfMaxSharedBytes = 48 * 1024;
 constexpr unsigned kFull = 0xFFFFFFFFu;
 
 __host__ __device__ constexpr int twf_payload_width(int num_physical) {
-  return (num_physical + 1 + 3) / 4 * 4;
+  return (num_physical + 2 + 3) / 4 * 4;
 }
 
 __device__ __forceinline__ void twf_st4_relaxed_sys(int* ptr, int4 v) {
@@ -96,6 +98,7 @@ __global__ void __launch_bounds__(kTwfThreads) twf_count_exchange_kernel(const I
                                                                          int top_k,
                                                                          const int32_t* __restrict__ token_count,
                                                                          int64_t token_count_value,
+                                                                         int keep_local,
                                                                          int32_t* __restrict__ payload_out,
                                                                          int32_t* __restrict__ gathered,
                                                                          const int64_t* __restrict__ peer_buffers,
@@ -124,7 +127,10 @@ __global__ void __launch_bounds__(kTwfThreads) twf_count_exchange_kernel(const I
   }
   __syncthreads();
   for (int j = tid; j < width; j += kTwfThreads) {
-    const int w = j < num_physical ? hist[j] : (j == num_physical ? static_cast<int>(nv) : 0);
+    const int w = j < num_physical    ? hist[j]
+                  : j == num_physical ? static_cast<int>(nv)
+                  : j == num_physical + 1 ? keep_local
+                                          : 0;
     payload[j] = w;
     if (payload_out != nullptr) payload_out[j] = w;
   }
@@ -258,8 +264,9 @@ __global__ void __launch_bounds__(kTwfPlanThreads) twf_plan_assign_kernel(const 
     const long long cost = act ? wt * tiles + static_cast<long long>(kTwfRowWeight4) * rows : 0;
     const long long reach = cost + static_cast<long long>(num_full + 1) * inc;
     const bool too_big = __any_sync(kFull, act && (reach >= static_cast<long long>(kTwfCostLimit) || nv < 0));
+    const bool keep_local = __any_sync(kFull, act && nv > 0 && gathered[lane * width + num_physical + 1] != 0);
     int quota = 0;
-    if (failed || too_big) {
+    if (failed || too_big || keep_local) {
       quota = nv;
     } else {
       unsigned c = static_cast<unsigned>(cost);
@@ -283,7 +290,7 @@ __global__ void __launch_bounds__(kTwfPlanThreads) twf_plan_assign_kernel(const 
       if (lane >= o) q += qq;
     }
     if (act) quota_end[lane + 1] = q;
-    if (lane == 0) quota_end[0] = 0, local_only = failed || too_big;
+    if (lane == 0) quota_end[0] = 0, local_only = failed || too_big || keep_local;
   }
   __syncthreads();
   const int my_nv = nvs[rank];
@@ -313,6 +320,7 @@ void twf_count_exchange(tvm::ffi::TensorView ids,
                         tvm::ffi::TensorView state,
                         tvm::ffi::TensorView status,
                         int64_t token_count_value,
+                        int64_t keep_local,
                         int64_t num_physical,
                         int64_t num_ranks,
                         int64_t rank,
@@ -345,7 +353,7 @@ void twf_count_exchange(tvm::ffi::TensorView ids,
   LaunchKernel(1, kTwfThreads, device_.unwrap(), static_cast<std::size_t>(shared_bytes)).enable_pdl(pdl != 0)(
       twf_count_exchange_kernel<IdT>, static_cast<const IdT*>(ids.data_ptr()), num_tokens.unwrap(),
       static_cast<int>(top_k.unwrap()), num_nv.unwrap() == 1 ? static_cast<const int32_t*>(token_count.data_ptr()) : nullptr,
-      token_count_value, exchange ? nullptr : static_cast<int32_t*>(payload_out.data_ptr()),
+      token_count_value, static_cast<int>(keep_local != 0), exchange ? nullptr : static_cast<int32_t*>(payload_out.data_ptr()),
       exchange ? static_cast<int32_t*>(gathered.data_ptr()) : nullptr,
       exchange ? static_cast<const int64_t*>(peer_buffers.data_ptr()) : nullptr,
       exchange ? static_cast<int32_t*>(state.data_ptr()) : nullptr,

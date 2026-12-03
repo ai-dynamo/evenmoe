@@ -26,8 +26,8 @@ MAX_RANKS = 32  # one warp lane per rank in the plan
 
 
 def payload_width(num_physical: int) -> int:
-    """Words of one count row: P counts and nv, rounded up to 4."""
-    return (int(num_physical) + 1 + 3) // 4 * 4
+    """Words of one count row: P counts, nv and the keep-local flag, rounded up to 4."""
+    return (int(num_physical) + 2 + 3) // 4 * 4
 
 
 @functools.cache
@@ -64,11 +64,15 @@ def count_and_exchange(
     num_physical: int,
     token_count: Tensor | int | None,
     exchange: PeerExchange | None = None,
+    *,
+    keep_local: bool = False,
 ) -> tuple[Tensor, Tensor | None]:
     """K1: ``(gathered [R, W], status [1])`` with a P2P exchange, else ``(this rank's row [W], None)``.
 
     ``physical_ids`` is the ``[num_tokens, top_k]`` routed TopK; ``token_count``
     (rows that are not padding) is a device tensor, an int, or None (all).
+    ``keep_local`` marks a rank whose stage does not use the plan: if any rank
+    with rows sets it, K2 keeps every rank's rows local for this call.
     """
 
     device = physical_ids.device
@@ -90,7 +94,7 @@ def count_and_exchange(
         tensors = (out, none32.view(0, 1), torch.empty(0, dtype=torch.int64, device=device), none32, none32)
         scalars = (1, 0, 0, 1)
     _count_exchange_module(ids.dtype).twf_count_exchange(
-        ids, nv_tensor, *tensors, nv_value, int(num_physical), *scalars, _pdl(device.index)
+        ids, nv_tensor, *tensors, nv_value, int(bool(keep_local)), int(num_physical), *scalars, _pdl(device.index)
     )
     return out, status
 

@@ -12,8 +12,8 @@ COST_LIMIT = 1 << 25
 ROW_WEIGHT4 = 6  # 4 * rho, rho = 1.5
 
 
-def count_rows(physical_ids, num_physical, token_count):
-    """Payload row ``[W]`` int32: rows of the first ``nv`` tokens per physical expert, nv."""
+def count_rows(physical_ids, num_physical, token_count, keep_local=False):
+    """Payload row ``[W]`` int32: rows of the first ``nv`` tokens per physical expert, nv, the keep-local flag."""
 
     ids = physical_ids.detach().cpu().to(torch.int64)
     ids = ids if ids.dim() == 2 else ids.reshape(-1, 1)
@@ -29,16 +29,18 @@ def count_rows(physical_ids, num_physical, token_count):
     out = torch.zeros(payload_width(num_physical), dtype=torch.int32)
     out[:num_physical] = torch.bincount(flat, minlength=num_physical).to(torch.int32)
     out[num_physical] = nv
+    out[num_physical + 1] = int(bool(keep_local))
     return out
 
 
 def plan(gathered, *, num_physical, num_local_physical, tile, status=0):
-    """Plan ``[4, R]`` int32: quota, nv, routed tiles, routed rows (every rank computes the same)."""
+    """Plan ``[5, R]`` int32: quota, nv, routed tiles, routed rows, keep-local (every rank computes the same)."""
 
     g = gathered.detach().cpu().to(torch.int64)
     ranks, per = g.shape[0], int(num_local_physical)
     assert num_physical == ranks * per
     nv = g[:, num_physical].tolist()
+    flagged = any(n > 0 and f != 0 for n, f in zip(nv, g[:, num_physical + 1].tolist()))
     totals = g[:, :num_physical].sum(0).reshape(ranks, per)
     tiles = (-(-totals // tile)).sum(1).tolist()
     rows = totals.sum(1).tolist()
@@ -48,7 +50,8 @@ def plan(gathered, *, num_physical, num_local_physical, tile, status=0):
     wt, wr = 4 * tile, ROW_WEIGHT4
     inc = wt + tile * wr
     cost = [wt * tiles[r] + wr * rows[r] for r in range(ranks)]
-    if status != 0 or any(c + (num_full + 1) * inc >= COST_LIMIT or n < 0 for c, n in zip(cost, nv)):
+    local = status != 0 or flagged or any(c + (num_full + 1) * inc >= COST_LIMIT or n < 0 for c, n in zip(cost, nv))
+    if local:
         quota = list(nv)
     else:
         quota = [0] * ranks
@@ -63,17 +66,19 @@ def plan(gathered, *, num_physical, num_local_physical, tile, status=0):
             cost[r] += inc
             tiles[r] += 1
             rows[r] += q
-    return torch.tensor([quota, nv, routed_tiles, routed_rows], dtype=torch.int32)
+    return torch.tensor([quota, nv, routed_tiles, routed_rows, [int(local)] * ranks], dtype=torch.int32)
 
 
-def assign(plan_tensor, rank, num_tokens, local_only=False):
+def assign(plan_tensor, rank, num_tokens):
     """Destination rank of each of this rank's ``num_tokens`` shared rows (-1 past nv).
 
     All shared rows of all ranks, interleaved round-robin by source rank, cut
-    into the quotas in rank order (``local_only``: a failed exchange).
+    into the quotas in rank order; every row stays local if the plan says so
+    (a failed exchange, a keep-local flag, a cost overflow).
     """
 
     p = plan_tensor.detach().cpu().to(torch.int64)
+    local_only = bool(p[4, 0])
     quota, nv = p[0].tolist(), p[1].tolist()
     out = torch.full((num_tokens,), -1, dtype=torch.int64)
     quota_end = torch.tensor([0, *torch.tensor(quota).cumsum(0).tolist()])

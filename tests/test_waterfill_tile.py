@@ -16,7 +16,7 @@ import torch
 
 from evenmoe import MoELoadBalancer, RoutingRequest
 from evenmoe.core.routing_pipeline import RoutingPipeline
-from evenmoe.core.types import PlacementSnapshot, RoutingPolicyConfig
+from evenmoe.core.types import PlacementSnapshot, RoutingPolicyConfig, RoutingStage
 from evenmoe.policies.l2.waterfill import ROUTING_POLICY, WaterfillL2Router
 
 cuda = pytest.mark.skipif(not torch.cuda.is_available(), reason="requires a CUDA device")
@@ -81,7 +81,16 @@ def test_assignment_is_the_proportional_split_and_exact(tile):
 
 def test_failed_exchange_keeps_rows_local():
     plan = _plan(_gathered([_batch(r, n) for r, n in enumerate(NV)], NV), 64, status=1)
-    assert plan[0].tolist() == NV and ref.assign(plan, 2, NV[2], local_only=True).tolist() == [2] * NV[2]
+    assert plan[0].tolist() == NV and ref.assign(plan, 2, NV[2]).tolist() == [2] * NV[2]
+
+
+def test_a_rank_outside_the_enabled_stages_keeps_every_rank_local_unless_it_is_idle():
+    batches = [_batch(r, n) for r, n in enumerate(NV)]
+    flagged = torch.stack([ref.count_rows(x, P, n, keep_local=r == 2) for r, (x, n) in enumerate(zip(batches, NV))])
+    plan = _plan(flagged, 64)
+    assert plan[0].tolist() == NV and ref.assign(plan, 5, NV[5]).tolist() == [5] * NV[5]
+    idle_flag = torch.stack([ref.count_rows(x, P, n, keep_local=n == 0) for x, n in zip(batches, NV)])  # rank 4 is idle
+    assert torch.equal(_plan(idle_flag, 64)[0], _plan(_gathered(batches, NV), 64)[0])
 
 
 # --------------------------------------------------- spec, knobs, composition
@@ -171,6 +180,14 @@ def test_tile_mode_falls_back_where_its_exchange_is_unsafe(monkeypatch, kwargs):
     assert router.tile_mode is None and router.candidates == "routed"
 
 
+def test_tile_mode_runs_on_megamoe_when_every_rank_routes(monkeypatch):
+    monkeypatch.setenv("EVENMOE_WATERFILL_TILE_ROWS", "64")
+    lb = MoELoadBalancer.from_algorithm(
+        "waterfill", ep_size=R, source_rank=1, experts_per_rank=PER, collectives=object(), a2a_backend="megamoe", every_rank_routes=True
+    )
+    assert lb._routing_policies["waterfill"].tile_mode.tile_rows == 64
+
+
 def test_tile_mode_config_errors(monkeypatch):
     tiled = {"tile_rows": 64}
     # The row-level options do not apply to tile mode.
@@ -179,8 +196,8 @@ def test_tile_mode_config_errors(monkeypatch):
     assert ROUTING_POLICY.resolve(RoutingPolicyConfig("waterfill", metadata=tiled)).rank_load is None
     monkeypatch.delenv("WATERFILL_LOAD_VIEW")
     monkeypatch.delenv("WATERFILL_CANDIDATES")
-    with pytest.raises(ValueError, match="stages"):
-        ROUTING_POLICY.resolve(RoutingPolicyConfig("waterfill", enabled_stages=frozenset({"decode"}), metadata=tiled))
+    gated = ROUTING_POLICY.resolve(RoutingPolicyConfig("waterfill", enabled_stages=frozenset({"decode"}), metadata=tiled))
+    assert gated.exchanges_counts  # the router applies the stages itself
     for bad in (0, -8, "x", 2.5, True):
         with pytest.raises(ValueError):
             ROUTING_POLICY.resolve(RoutingPolicyConfig("waterfill", metadata={"tile_rows": bad}))
@@ -201,8 +218,9 @@ def test_kernels_match_the_host_mirror(tile):
         ids = torch.randint(-1, P + 3, (n, K), generator=torch.Generator().manual_seed(n)).to(id_dtype)  # padding, out of range
         for token_count in (None, max(n - 3, 0), torch.tensor([max(n - 5, 0)], dtype=torch.int32)):
             tc = token_count.cuda() if isinstance(token_count, torch.Tensor) else token_count
-            row, status = count_and_exchange(ids.cuda(), P, tc)
-            assert status is None and torch.equal(row.cpu(), ref.count_rows(ids, P, token_count))
+            for keep_local in (False, True):
+                row, status = count_and_exchange(ids.cuda(), P, tc, keep_local=keep_local)
+                assert status is None and torch.equal(row.cpu(), ref.count_rows(ids, P, token_count, keep_local))
     for seed, ranks in ((0, 8), (1, 8), (2, 4)):  # seed 0: all ranks idle but one
         per = PER if ranks == 8 else 16
         g = torch.Generator().manual_seed(seed)
@@ -213,7 +231,14 @@ def test_kernels_match_the_host_mirror(tile):
             want = ref.plan(gathered, num_physical=ranks * per, num_local_physical=per, tile=tile, status=flag)
             for rank in range(ranks):
                 shared = plan_and_assign(gathered.cuda(), num_local_physical=per, rank=rank, num_tokens=nv[rank] + 2, tile_rows=tile, status=status)
-                assert torch.equal(shared.cpu(), ref.assign(want, rank, nv[rank] + 2, local_only=flag != 0))
+                assert torch.equal(shared.cpu(), ref.assign(want, rank, nv[rank] + 2))
+        for flagged in (0, ranks - 1):  # rank 0 is idle with seed 0: its flag does not count
+            gathered_f = gathered.clone()
+            gathered_f[flagged, ranks * per + 1] = 1
+            want = ref.plan(gathered_f, num_physical=ranks * per, num_local_physical=per, tile=tile)
+            for rank in range(ranks):
+                shared = plan_and_assign(gathered_f.cuda(), num_local_physical=per, rank=rank, num_tokens=nv[rank] + 2, tile_rows=tile)
+                assert torch.equal(shared.cpu(), ref.assign(want, rank, nv[rank] + 2))
 
 
 @cuda
@@ -223,15 +248,16 @@ def test_p2p_emulated_group_gives_the_quotas_on_every_rank(tile):
 
     exchanges = ref.local_peer_exchanges(R, payload_width(P))
     streams = [torch.cuda.Stream() for _ in range(R)]
-    for it in range(2):
+    for it in range(3):
         xs = [_batch(10 * it + r, NV[r]).to(torch.int32).cuda() for r in range(R)]
+        flags = [it == 2 and r == 2 for r in range(R)]  # call 2: rank 2 is outside the enabled stages
         outs = [None] * R
         torch.cuda.synchronize()
         for r in range(R):
             with torch.cuda.stream(streams[r]):
-                outs[r] = count_and_exchange(xs[r], P, NV[r], exchanges[r])
+                outs[r] = count_and_exchange(xs[r], P, NV[r], exchanges[r], keep_local=flags[r])
         torch.cuda.synchronize()
-        want = _gathered([x.cpu() for x in xs], NV)
+        want = torch.stack([ref.count_rows(x.cpu(), P, n, f) for x, n, f in zip(xs, NV, flags)])
         received = torch.zeros(R, dtype=torch.int64)
         for r in range(R):
             rows, status = outs[r]
@@ -239,6 +265,8 @@ def test_p2p_emulated_group_gives_the_quotas_on_every_rank(tile):
             shared = plan_and_assign(rows, num_local_physical=PER, rank=r, num_tokens=NV[r], tile_rows=tile, status=status)
             received += torch.bincount(shared.cpu(), minlength=R)
         assert received.tolist() == _plan(want, tile)[0].tolist()  # every rank's split adds up to the same quotas
+        if it == 2:
+            assert received.tolist() == NV  # kept local
 
 
 @cuda
@@ -308,8 +336,8 @@ def test_policy_through_the_orchestrator_and_the_adapter_including_an_idle_rank(
         tile_mode = lb._routing_policies["waterfill"].tile_mode
         tile_mode.peer_exchange = object()  # stands in for prepare_layer's P2P set-up
 
-        def exchange(physical, num_physical, token_count, peer_exchange, s=s, tile_mode=tile_mode):
-            assert peer_exchange is tile_mode.peer_exchange
+        def exchange(physical, num_physical, token_count, peer_exchange, *, keep_local, s=s, tile_mode=tile_mode):
+            assert peer_exchange is tile_mode.peer_exchange and not keep_local
             row, _ = count_and_exchange(physical, num_physical, token_count)
             assert torch.equal(row.cpu(), full[s])
             return full.to(dev), torch.zeros(1, dtype=torch.int32, device=dev)
@@ -325,6 +353,40 @@ def test_policy_through_the_orchestrator_and_the_adapter_including_an_idle_rank(
         assert torch.equal(dec.shared_expert_rank.cpu().to(torch.int64), want)
         out = to_sglang_routing_output(dec, num_routed_experts=P, world_size=R, routed_scaling_factor=2.5)
         assert torch.equal(out.topk_ids[: NV[s], K].cpu().to(torch.int64), want[: NV[s]] * (PER + 1) + PER)
+
+
+@cuda
+def test_enabled_stages_gate_the_plan_but_every_rank_still_exchanges(monkeypatch):
+    import evenmoe.kernels.tile_waterfill as twf
+
+    dev = torch.device("cuda")
+    snap = _snapshot(dev)
+    gated = RoutingPolicyConfig("waterfill", enabled_stages=frozenset({"decode"}), metadata={"tile_rows": 64})
+    count_and_exchange, calls = twf.count_and_exchange, []
+
+    def exchange(physical, num_physical, token_count, peer_exchange, *, keep_local):
+        calls.append(keep_local)
+        row, _ = count_and_exchange(physical, num_physical, token_count, keep_local=keep_local)
+        return row.view(1, -1).repeat(R, 1), torch.zeros(1, dtype=torch.int32, device=dev)
+
+    monkeypatch.setattr(twf, "count_and_exchange", exchange)
+    s = 3
+    x = _batch(50, 20).to(torch.int32).to(dev)
+    lb = MoELoadBalancer.from_algorithm(RoutingPipeline.from_value(["static", gated]), ep_size=R, source_rank=s, experts_per_rank=PER, collectives=object())
+    lb._routing_policies["waterfill"].tile_mode.peer_exchange = object()
+    monkeypatch.setenv("WATERFILL_LOAD_VIEW", "local")
+    row_lb = MoELoadBalancer.from_algorithm("static+waterfill", ep_size=R, source_rank=s, experts_per_rank=PER)
+    monkeypatch.delenv("WATERFILL_LOAD_VIEW")
+    for stage in (RoutingStage.PREFILL, None, RoutingStage.DECODE, RoutingStage.IDLE):
+        req = RoutingRequest(layer_id=0, logical_topk_ids=x, topk_weights=torch.rand(20, K, device=dev), placement=snap, stage=stage)
+        dec = lb.route_tokens(req)
+        assert "waterfill" in dec.metadata["executed_policies"]  # called on every stage
+        if stage is RoutingStage.DECODE:  # every rank flags nothing: the tile plan
+            assert calls[-1] is False and dec.shared_expert_rank.shape == (20,)
+        else:  # this rank keeps its rows out of the plan and routes as local row-level Waterfill
+            assert calls[-1] is True
+            assert torch.equal(dec.shared_expert_rank, row_lb.route_tokens(req).shared_expert_rank)
+    assert len(calls) == 4
 
 
 @cuda

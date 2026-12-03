@@ -108,6 +108,7 @@ class MoELoadBalancer:
         registry: PolicyRegistry | None = None,
         placement_policy: PlacementPolicyConfig | str | None = None,
         a2a_backend: str | None = None,
+        every_rank_routes: bool = False,
         **options: object,
     ) -> MoELoadBalancer:
         """Build the routers one algorithm expression selects.
@@ -126,14 +127,15 @@ class MoELoadBalancer:
         A policy that reads the global rank load or exchanges counts itself
         falls back to its declared fallback when the per-layer collective is
         unsafe: with no ``collectives`` and EP size > 1, or on ``a2a_backend``
-        MegaMoE, where every EP rank entering the collective has not been
-        verified.
+        MegaMoE unless the caller sets ``every_rank_routes``, declaring that
+        every EP rank (an idle one with an empty batch) makes every routing
+        call of every MoE layer.
         """
 
         pipeline = RoutingPipeline.from_value(algorithm, registry=registry)
         if collectives is None and ep_size > 1:
             unsafe = f"no RoutingCollectives for EP size {ep_size}"
-        elif a2a_backend == A2A_MEGAMOE:
+        elif a2a_backend == A2A_MEGAMOE and not every_rank_routes:
             unsafe = "every EP rank entering the collective is not verified on MegaMoE"
         else:
             unsafe = None
@@ -191,6 +193,10 @@ class MoELoadBalancer:
             return spec
         spec = self._registry.lookup(config.name)
         return None if spec is None else spec.resolve(config)
+
+    def _exchanges_counts(self, config: RoutingPolicyConfig) -> bool:
+        spec = self._policy_spec(config)
+        return spec is not None and spec.exchanges_counts
 
     def on_placement_committed(self, placement: PlacementSnapshot) -> None:
         """Notify active policies that a framework placement was committed.
@@ -463,7 +469,12 @@ class MoELoadBalancer:
         policy_values = request.policies or self._routing_pipeline.post_topk_policies
         for policy_value in policy_values:
             policy_config = RoutingPolicyConfig.from_value(policy_value)
-            if not policy_config.should_run_for_stage(request.stage):
+            if not policy_config.should_run_for_stage(request.stage) and not (
+                # A policy that exchanges counts itself is called on every
+                # stage, so every EP rank stays in step; it applies
+                # ``enabled_stages`` itself.
+                not policy_config.is_disabled and self._exchanges_counts(policy_config)
+            ):
                 skipped.append(policy_config.name)
                 continue
             try:

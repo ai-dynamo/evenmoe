@@ -170,8 +170,8 @@ def section_b(me, ranks, dev, group):
     snap = snapshot(ranks, dev)
     inv = snap.default_physical_for_logical.cpu().to(torch.int64)
 
-    def balancer(tile):
-        config = RoutingPolicyConfig("waterfill", metadata={"tile_rows": tile})
+    def balancer(tile, stages=None):
+        config = RoutingPolicyConfig("waterfill", enabled_stages=stages, metadata={"tile_rows": tile})
         coll = WithGroup(group)
         lb = MoELoadBalancer.from_algorithm(
             RoutingPipeline.from_value(["static", config]), ep_size=ranks, source_rank=me, experts_per_rank=PER, collectives=coll, ep_collectives=coll
@@ -198,6 +198,27 @@ def section_b(me, ranks, dev, group):
             out = to_sglang_routing_output(dec, num_routed_experts=p, world_size=ranks, routed_scaling_factor=RSF)
             assert torch.equal(out.topk_ids[:n, K].cpu().to(torch.int64), want[:n] * (PER + 1) + PER)
             checked += 1
+    # Decode-only tile mode with the ranks in different stages: every rank still
+    # exchanges; a call with a prefilling rank keeps the decoding ranks' rows local.
+    lb = balancer(64, frozenset({"decode"}))
+    for step in range(6):
+        n = nv_for(step, me, ranks)
+        stage = "prefill" if step % 2 and me == 1 else "decode"
+        x = batch(900 + 10 * step + me, n, p, dev)
+        req = to_routing_request(
+            layer_id=0, logical_topk_ids=x, topk_weights=torch.rand(n, K, device=dev), placement=snap,
+            token_count=torch.tensor([n], dtype=torch.int32, device=dev), routed_scaling_factor=RSF, stage=stage,
+        )
+        shared = lb.route_tokens(req).shared_expert_rank.cpu().to(torch.int64)
+        row = ref.count_rows(inv[x.cpu().to(torch.int64)], p, n, keep_local=stage != "decode")
+        want = ref.assign(ref.plan(all_gather_rows(row.to(dev)).cpu(), num_physical=p, num_local_physical=PER, tile=64), me, n)
+        if stage == "decode":
+            assert torch.equal(shared, want)
+            if step % 2:
+                assert shared.tolist() == [me] * n, "a prefilling rank keeps the decoding ranks' rows local"
+        else:
+            assert shared.shape == (n,) and bool(((shared >= 0) & (shared < ranks)).all())  # local row-level Waterfill
+        checked += 1
     # CUDA graph of the whole policy + adapter, replayed with new inputs.
     lb = balancer(16)
     x_buf = torch.full((96, K), -1, dtype=torch.int32, device=dev)
