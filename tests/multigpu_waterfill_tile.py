@@ -7,12 +7,11 @@
 
 A) K1's P2P exchange against ``dist.all_gather`` of the host-mirror payloads and
    K2 against the host mirror, eager and CUDA-graph replay, tiles 1..128, idle
-   ranks, ranks reporting different tiles; a late peer makes the others keep
-   every row local and the next call is back in step.
+   ranks; a late peer makes the others keep every row local and the next call
+   is back in step.
 B) The whole policy (``static+waterfill`` with ``tile_rows``, through
-   ``MoELoadBalancer.from_algorithm``) and the SGLang adapter, with the P2P
-   exchange and with the framework all-reduce (collectives without a
-   ``device_group``), each swept tile passed per call in ``metadata['tile_rows']``; CUDA-graph replay.
+   ``MoELoadBalancer.from_algorithm``) and the SGLang adapter over the P2P
+   exchange, one balancer per swept tile; CUDA-graph replay.
 
 Prints one PASS/FAIL line per section on rank 0 and exits non-zero on a failure.
 """
@@ -21,7 +20,6 @@ import os
 import sys
 import time
 import traceback
-from dataclasses import replace
 
 import _waterfill_tile_reference as ref
 import torch
@@ -44,22 +42,16 @@ def log(*args):
         print(*args, flush=True)
 
 
-class AllReduceOnly:
-    """The framework's collectives without a ``device_group``: tile mode uses the all-reduce."""
+class WithGroup:
+    """The framework's collectives: tile mode sets up P2P over ``device_group``."""
 
     def __init__(self, group):
-        self.group = group
+        self.device_group = group
         self.rank, self.world_size = dist.get_rank(group), dist.get_world_size(group)
 
     def all_reduce_sum(self, x):
-        dist.all_reduce(x, group=self.group)
+        dist.all_reduce(x, group=self.device_group)
         return x
-
-
-class WithGroup(AllReduceOnly):
-    @property
-    def device_group(self):
-        return self.group
 
 
 def batch(seed, n, experts, device):
@@ -82,9 +74,9 @@ def nv_for(step, rank, ranks):
     return (7 * step + 13 * rank) % 97 + (1 if step % 2 else 40)
 
 
-def check_k2(gathered, status, want, me, p, n):
-    shared = plan_and_assign(gathered, num_local_physical=PER, rank=me, num_tokens=n, rho=1.5, status=status)
-    want_plan = ref.plan(want.cpu(), num_physical=p, num_local_physical=PER, rank=me)
+def check_k2(gathered, status, want, me, p, n, tile):
+    shared = plan_and_assign(gathered, num_local_physical=PER, rank=me, num_tokens=n, tile_rows=tile, status=status)
+    want_plan = ref.plan(want.cpu(), num_physical=p, num_local_physical=PER, tile=tile)
     assert torch.equal(shared.cpu(), ref.assign(want_plan, me, n))
     received = torch.bincount(shared[shared >= 0].to(torch.int64), minlength=dist.get_world_size())
     dist.all_reduce(received)
@@ -101,19 +93,18 @@ def section_a(me, ranks, dev, group):
         for step in range(6):
             n = nv_for(step, me, ranks)
             x = batch(1000 * tile + 10 * step + me, n + 3, p, dev)  # 3 rows past nv
-            my_tile = tile if step % 2 else max(1, tile // 2 + me % 3)  # ranks may disagree
-            rows, status = count_and_exchange(x, p, n, my_tile, ex)
-            want = all_gather_rows(ref.count_rows(x, p, n, my_tile).to(dev))
+            rows, status = count_and_exchange(x, p, n, ex)
+            want = all_gather_rows(ref.count_rows(x, p, n).to(dev))
             assert int(status.item()) == 0 and torch.equal(rows, want)
-            check_k2(rows, status, want, me, p, x.shape[0])
+            check_k2(rows, status, want, me, p, x.shape[0], tile)
             checked += 1
     # CUDA graph: K1 + K2 captured once, replayed with new inputs.
     x_buf = torch.zeros(160, K, dtype=torch.int32, device=dev)
     nv_buf = torch.zeros(1, dtype=torch.int32, device=dev)
 
     def run():
-        rows, status = count_and_exchange(x_buf, p, nv_buf, 24, ex)
-        return rows, status, plan_and_assign(rows, num_local_physical=PER, rank=me, num_tokens=160, rho=1.5, status=status)
+        rows, status = count_and_exchange(x_buf, p, nv_buf, ex)
+        return rows, status, plan_and_assign(rows, num_local_physical=PER, rank=me, num_tokens=160, tile_rows=24, status=status)
 
     stream = torch.cuda.Stream()
     stream.wait_stream(torch.cuda.current_stream())
@@ -136,29 +127,29 @@ def section_a(me, ranks, dev, group):
         dist.barrier()
         graph.replay()
         torch.cuda.synchronize()
-        want = all_gather_rows(ref.count_rows(x, p, n, 24).to(dev))
+        want = all_gather_rows(ref.count_rows(x, p, n).to(dev))
         assert int(g_status.item()) == 0 and torch.equal(g_rows, want)
-        assert torch.equal(g_shared.cpu(), ref.assign(ref.plan(want.cpu(), num_physical=p, num_local_physical=PER, rank=me), me, 160))
+        assert torch.equal(g_shared.cpu(), ref.assign(ref.plan(want.cpu(), num_physical=p, num_local_physical=PER, tile=24), me, 160))
         checked += 1
     # Late peer: rank 3 arrives ~300 ms late with a 50 ms timeout.
     late = create_peer_exchange(group, width=width, timeout_ms=50)
     x = batch(5, 20, p, dev)
     for _ in range(2):  # compile and settle first
-        count_and_exchange(x, p, 20, 16, late)
+        count_and_exchange(x, p, 20, late)
         torch.cuda.synchronize()
         dist.barrier()
     if me == 3 % ranks:
         time.sleep(0.3)
-    rows, status = count_and_exchange(x, p, 20, 16, late)
-    shared = plan_and_assign(rows, num_local_physical=PER, rank=me, num_tokens=20, rho=1.5, status=status)
+    rows, status = count_and_exchange(x, p, 20, late)
+    shared = plan_and_assign(rows, num_local_physical=PER, rank=me, num_tokens=20, tile_rows=16, status=status)
     torch.cuda.synchronize()
     if me != 3 % ranks:
         assert int(status.item()) != 0, "a late peer must fail the waiting ranks' call"
         assert shared.tolist() == [me] * 20, "a failed call keeps every row local"
     dist.barrier()
-    rows, status = count_and_exchange(x, p, 20, 16, late)
+    rows, status = count_and_exchange(x, p, 20, late)
     torch.cuda.synchronize()
-    want = all_gather_rows(ref.count_rows(x, p, 20, 16).to(dev))
+    want = all_gather_rows(ref.count_rows(x, p, 20).to(dev))
     assert int(status.item()) == 0 and torch.equal(rows, want), "the next call is back in step"
     return checked
 
@@ -178,38 +169,37 @@ def section_b(me, ranks, dev, group):
     p = ranks * PER
     snap = snapshot(ranks, dev)
     inv = snap.default_physical_for_logical.cpu().to(torch.int64)
-    config = RoutingPolicyConfig("waterfill", metadata={"tile_rows": 64})
-    lbs = {}
-    for name, coll in (("p2p", WithGroup(group)), ("all_reduce", AllReduceOnly(group))):
+
+    def balancer(tile):
+        config = RoutingPolicyConfig("waterfill", metadata={"tile_rows": tile})
+        coll = WithGroup(group)
         lb = MoELoadBalancer.from_algorithm(
             RoutingPipeline.from_value(["static", config]), ep_size=ranks, source_rank=me, experts_per_rank=PER, collectives=coll, ep_collectives=coll
         )
         lb.on_placement_committed(snap)
-        lbs[name] = lb
-    assert lbs["p2p"]._routing_policies["waterfill"].tile_mode.peer_exchange is not None, "P2P inside one node"
-    assert lbs["all_reduce"]._routing_policies["waterfill"].tile_mode.peer_exchange is None
+        return lb
+
     checked = 0
-    for tile in TILES:
+    for tile in TILES[1:]:  # tile_rows=1 is row-level Waterfill
+        lb = balancer(tile)
+        assert lb._routing_policies["waterfill"].tile_mode.peer_exchange is not None, "P2P inside one node"
         for step in range(4):
             n = nv_for(step, me, ranks)
             x = batch(500 * tile + 10 * step + me, n + 2, p, dev)
             w = torch.rand(x.shape[0], K, device=dev)
-            row = ref.count_rows(inv[x.cpu().to(torch.int64)], p, n, tile)
-            want = ref.assign(ref.plan(all_gather_rows(row.to(dev)).cpu(), num_physical=p, num_local_physical=PER, rank=me), me, x.shape[0])
-            outs = []
-            for lb in lbs.values():
-                req = to_routing_request(
-                    layer_id=0, logical_topk_ids=x, topk_weights=w, placement=snap,
-                    token_count=torch.tensor([n], dtype=torch.int32, device=dev), routed_scaling_factor=RSF,
-                )
-                req = replace(req, metadata={**req.metadata, "tile_rows": tile})
-                dec = lb.route_tokens(req)
-                assert torch.equal(dec.shared_expert_rank.cpu().to(torch.int64), want)
-                outs.append(to_sglang_routing_output(dec, num_routed_experts=p, world_size=ranks, routed_scaling_factor=RSF))
-            assert torch.equal(outs[0].topk_ids, outs[1].topk_ids) and torch.equal(outs[0].topk_weights, outs[1].topk_weights)
+            row = ref.count_rows(inv[x.cpu().to(torch.int64)], p, n)
+            want = ref.assign(ref.plan(all_gather_rows(row.to(dev)).cpu(), num_physical=p, num_local_physical=PER, tile=tile), me, x.shape[0])
+            req = to_routing_request(
+                layer_id=0, logical_topk_ids=x, topk_weights=w, placement=snap,
+                token_count=torch.tensor([n], dtype=torch.int32, device=dev), routed_scaling_factor=RSF,
+            )
+            dec = lb.route_tokens(req)
+            assert torch.equal(dec.shared_expert_rank.cpu().to(torch.int64), want)
+            out = to_sglang_routing_output(dec, num_routed_experts=p, world_size=ranks, routed_scaling_factor=RSF)
+            assert torch.equal(out.topk_ids[:n, K].cpu().to(torch.int64), want[:n] * (PER + 1) + PER)
             checked += 1
     # CUDA graph of the whole policy + adapter, replayed with new inputs.
-    lb = lbs["p2p"]
+    lb = balancer(16)
     x_buf = torch.full((96, K), -1, dtype=torch.int32, device=dev)
     w_buf = torch.rand(96, K, device=dev)
     nv_buf = torch.zeros(1, dtype=torch.int32, device=dev)
@@ -219,7 +209,6 @@ def section_b(me, ranks, dev, group):
             layer_id=0, logical_topk_ids=x_buf, topk_weights=w_buf, placement=snap, token_count=nv_buf,
             routed_scaling_factor=RSF,
         )
-        req = replace(req, metadata={**req.metadata, "tile_rows": 16})
         dec = lb.route_tokens(req)
         return dec, to_sglang_routing_output(dec, num_routed_experts=p, world_size=ranks, routed_scaling_factor=RSF)
 
@@ -244,8 +233,8 @@ def section_b(me, ranks, dev, group):
         dist.barrier()
         graph.replay()
         torch.cuda.synchronize()
-        row = ref.count_rows(inv[x.cpu().to(torch.int64).clamp(min=0)].masked_fill(x.cpu() < 0, -1), p, n, 16)
-        want = ref.assign(ref.plan(all_gather_rows(row.to(dev)).cpu(), num_physical=p, num_local_physical=PER, rank=me), me, 96)
+        row = ref.count_rows(inv[x.cpu().to(torch.int64).clamp(min=0)].masked_fill(x.cpu() < 0, -1), p, n)
+        want = ref.assign(ref.plan(all_gather_rows(row.to(dev)).cpu(), num_physical=p, num_local_physical=PER, tile=16), me, 96)
         assert torch.equal(g_dec.shared_expert_rank.cpu().to(torch.int64), want)
         assert torch.equal(g_out.topk_ids[:n, K].cpu().to(torch.int64), want[:n] * (PER + 1) + PER)
         checked += 1

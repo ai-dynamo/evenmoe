@@ -26,8 +26,8 @@ MAX_RANKS = 32  # one warp lane per rank in the plan
 
 
 def payload_width(num_physical: int) -> int:
-    """Words of one count row: P counts, nv, tile rows, rounded up to 4."""
-    return (int(num_physical) + 2 + 3) // 4 * 4
+    """Words of one count row: P counts and nv, rounded up to 4."""
+    return (int(num_physical) + 1 + 3) // 4 * 4
 
 
 @functools.cache
@@ -63,7 +63,6 @@ def count_and_exchange(
     physical_ids: Tensor,
     num_physical: int,
     token_count: Tensor | int | None,
-    tile_rows: int,
     exchange: PeerExchange | None = None,
 ) -> tuple[Tensor, Tensor | None]:
     """K1: ``(gathered [R, W], status [1])`` with a P2P exchange, else ``(this rank's row [W], None)``.
@@ -91,7 +90,7 @@ def count_and_exchange(
         tensors = (out, none32.view(0, 1), torch.empty(0, dtype=torch.int64, device=device), none32, none32)
         scalars = (1, 0, 0, 1)
     _count_exchange_module(ids.dtype).twf_count_exchange(
-        ids, nv_tensor, *tensors, nv_value, int(num_physical), int(tile_rows), *scalars, _pdl(device.index)
+        ids, nv_tensor, *tensors, nv_value, int(num_physical), *scalars, _pdl(device.index)
     )
     return out, status
 
@@ -102,11 +101,14 @@ def plan_and_assign(
     num_local_physical: int,
     rank: int,
     num_tokens: int,
-    rho: float,
+    tile_rows: int,
     status: Tensor | None = None,
     out_dtype: torch.dtype = torch.int64,
 ) -> Tensor:
-    """K2: the shared-expert destination rank of each of this rank's ``num_tokens`` rows (-1 past nv)."""
+    """K2: the shared-expert destination rank of each of this rank's ``num_tokens`` rows (-1 past nv).
+
+    ``tile_rows`` is the MoE kernel's tile, the same on every rank.
+    """
 
     device = gathered.device
     shared_rank = torch.empty(num_tokens, dtype=out_dtype, device=device)
@@ -116,7 +118,7 @@ def plan_and_assign(
         shared_rank,
         gathered.shape[0] * int(num_local_physical),
         int(num_local_physical),
-        round(4 * rho),
+        int(tile_rows),
         int(rank),
         _pdl(device.index),
     )

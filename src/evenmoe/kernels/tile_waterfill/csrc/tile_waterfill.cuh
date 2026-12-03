@@ -7,15 +7,15 @@
 //
 // K1 twf_count_exchange: one CTA counts this rank's routed rows per physical
 //   expert into its payload row -- [0, P) counts of the first nv tokens, [P]
-//   nv, [P + 1] tile rows, zero padding to W = round_up(P + 2, 4) -- and, with
+//   nv, zero padding to W = round_up(P + 1, 4) -- and, with
 //   peer buffers, all-gathers every rank's row over NVLink (protocol in
 //   evenmoe/kernels/p2p.py); without them it only writes the row. After
 //   kTwfMaxFailures consecutive timed-out or overwritten exchanges (a rank
 //   that keeps skipping calls) the process stops exchanging and keeps rows
 //   local; an overflowing value keeps only that call local.
-// K2 twf_plan_assign: every CTA computes the same plan, then assigns its
-//   tokens. T = the largest tile reported by a rank with tokens (this rank's
-//   own after a failed exchange). Rank r costs 4T * tiles_r + wr4 * rows_r
+// K2 twf_plan_assign: every CTA computes the same plan for tile T (the same
+//   on every rank), then assigns its tokens. Rank r costs
+//   4T * tiles_r + kTwfRowWeight4 * rows_r
 //   (routed tiles sum_p ceil(g_p / T) and routed rows; slot p is on rank
 //   p / per). The sum(nv) shared rows become full tiles plus at most one
 //   partial tile; each goes to the smallest key (cls, cost, rank): cls 0 =
@@ -48,12 +48,13 @@ constexpr int kTwfMaxRanks = 32;      // one warp lane per rank
 constexpr int kTwfValueMax = 0xFFFF;  // 16-bit payload values on the wire
 constexpr int kTwfFailTimeout = 1, kTwfFailOverwritten = 2, kTwfFailOverflow = 4, kTwfFailDisabled = 8;
 constexpr int kTwfMaxFailures = 8;  // consecutive failed exchanges before this process stops exchanging
+constexpr int kTwfRowWeight4 = 6;   // a routed row's weight against 4 per tile row (rho = 1.5)
 constexpr unsigned kTwfCostLimit = 1u << 25;  // key = cls(2) | cost(25) | rank(5)
 constexpr int64_t kTwfMaxSharedBytes = 48 * 1024;
 constexpr unsigned kFull = 0xFFFFFFFFu;
 
 __host__ __device__ constexpr int twf_payload_width(int num_physical) {
-  return (num_physical + 2 + 3) / 4 * 4;
+  return (num_physical + 1 + 3) / 4 * 4;
 }
 
 __device__ __forceinline__ void twf_st4_relaxed_sys(int* ptr, int4 v) {
@@ -103,7 +104,6 @@ __global__ void __launch_bounds__(kTwfThreads) twf_count_exchange_kernel(const I
                                                                          int num_ranks,
                                                                          int rank,
                                                                          int num_physical,
-                                                                         int tile_rows,
                                                                          long long timeout_ns) {
   device::PDLWaitPrimary<true>();  // PDL: no-ops unless the launch attribute is set
   device::PDLTriggerSecondary<true>();
@@ -124,7 +124,7 @@ __global__ void __launch_bounds__(kTwfThreads) twf_count_exchange_kernel(const I
   }
   __syncthreads();
   for (int j = tid; j < width; j += kTwfThreads) {
-    const int w = j < num_physical ? hist[j] : (j == num_physical ? static_cast<int>(nv) : (j == num_physical + 1 ? tile_rows : 0));
+    const int w = j < num_physical ? hist[j] : (j == num_physical ? static_cast<int>(nv) : 0);
     payload[j] = w;
     if (payload_out != nullptr) payload_out[j] = w;
   }
@@ -211,24 +211,18 @@ __global__ void __launch_bounds__(kTwfPlanThreads) twf_plan_assign_kernel(const 
                                                                           int width,
                                                                           int num_physical,
                                                                           int per,
-                                                                          int wr4) {
+                                                                          int block_m) {
   device::PDLWaitPrimary<true>();
   device::PDLTriggerSecondary<true>();
   __shared__ int rt[kTwfMaxRanks], rr[kTwfMaxRanks], nvs[kTwfMaxRanks], quota_end[kTwfMaxRanks + 1];
-  __shared__ int tile, local_only;
+  __shared__ int local_only;
   const int tid = threadIdx.x;
   const bool failed = status != nullptr && status[0] != 0;
   if (tid < 32) {
-    const bool act = tid < num_ranks;
-    const int nv = act ? gathered[tid * width + num_physical] : 0;
-    const int t = act ? gathered[tid * width + num_physical + 1] : 0;
     rt[tid] = rr[tid] = 0;
-    nvs[tid] = nv;
-    const unsigned m = __reduce_max_sync(kFull, (act && nv > 0 && t > 0) ? static_cast<unsigned>(t) : 0u);
-    if (tid == 0) tile = (failed || m == 0) ? max(gathered[rank * width + num_physical + 1], 1) : static_cast<int>(m);
+    nvs[tid] = tid < num_ranks ? gathered[tid * width + num_physical] : 0;
   }
   __syncthreads();
-  const int block_m = tile;
   // Routed tiles and rows per rank.
   for (int base = 0; base < num_physical; base += kTwfPlanThreads) {
     const int p = base + tid;
@@ -256,12 +250,12 @@ __global__ void __launch_bounds__(kTwfPlanThreads) twf_plan_assign_kernel(const 
     const bool act = lane < num_ranks;
     int tiles = act ? rt[lane] : 0, rows = act ? rr[lane] : 0;
     const int nv = act ? nvs[lane] : 0;
-    const long long wt = 4LL * block_m, inc = wt + static_cast<long long>(block_m) * wr4;
+    const long long wt = 4LL * block_m, inc = wt + static_cast<long long>(block_m) * kTwfRowWeight4;
     const int max_tiles = static_cast<int>(__reduce_max_sync(kFull, act ? static_cast<unsigned>(tiles) : 0u));
     const int max_rows = static_cast<int>(__reduce_max_sync(kFull, act ? static_cast<unsigned>(rows) : 0u));
     const int total = static_cast<int>(__reduce_add_sync(kFull, static_cast<unsigned>(nv)));
     const int num_full = total / block_m, rem = total - num_full * block_m;
-    const long long cost = act ? wt * tiles + static_cast<long long>(wr4) * rows : 0;
+    const long long cost = act ? wt * tiles + static_cast<long long>(kTwfRowWeight4) * rows : 0;
     const long long reach = cost + static_cast<long long>(num_full + 1) * inc;
     const bool too_big = __any_sync(kFull, act && (reach >= static_cast<long long>(kTwfCostLimit) || nv < 0));
     int quota = 0;
@@ -320,7 +314,6 @@ void twf_count_exchange(tvm::ffi::TensorView ids,
                         tvm::ffi::TensorView status,
                         int64_t token_count_value,
                         int64_t num_physical,
-                        int64_t tile_rows,
                         int64_t num_ranks,
                         int64_t rank,
                         int64_t buffer_words,
@@ -344,7 +337,6 @@ void twf_count_exchange(tvm::ffi::TensorView ids,
   const bool exchange = num_peers.unwrap() > 0;
   RuntimeCheck(shared_bytes <= kTwfMaxSharedBytes, "waterfill tile mode: ", num_physical, " physical experts need ",
                shared_bytes, " bytes of shared memory for the count, above ", kTwfMaxSharedBytes);
-  RuntimeCheck(tile_rows >= 1 && tile_rows < kTwfValueMax, "tile_rows must lie in [1, ", kTwfValueMax, ")");
   RuntimeCheck(num_nv.unwrap() <= 1 && payload_words.unwrap() == (exchange ? 0 : w), "bad token_count / payload");
   RuntimeCheck(!exchange || (num_peers.unwrap() == num_ranks && rank >= 0 && rank < num_ranks &&
                              gathered_rows.unwrap() == num_ranks && gathered_cols.unwrap() == w &&
@@ -358,7 +350,7 @@ void twf_count_exchange(tvm::ffi::TensorView ids,
       exchange ? static_cast<const int64_t*>(peer_buffers.data_ptr()) : nullptr,
       exchange ? static_cast<int32_t*>(state.data_ptr()) : nullptr,
       exchange ? static_cast<int32_t*>(status.data_ptr()) : nullptr, static_cast<int>(num_ranks), static_cast<int>(rank),
-      static_cast<int>(num_physical), static_cast<int>(tile_rows), static_cast<long long>(timeout_ns));
+      static_cast<int>(num_physical), static_cast<long long>(timeout_ns));
 }
 
 template <typename OutT>
@@ -367,7 +359,7 @@ void twf_plan_assign(tvm::ffi::TensorView gathered,
                      tvm::ffi::TensorView shared_rank,
                      int64_t num_physical,
                      int64_t per,
-                     int64_t wr4,
+                     int64_t tile_rows,
                      int64_t rank,
                      int64_t pdl) {
   using namespace host;
@@ -382,14 +374,14 @@ void twf_plan_assign(tvm::ffi::TensorView gathered,
   RuntimeCheck(rank >= 0 && rank < ranks && per > 0 && num_physical == ranks * per && num_status.unwrap() <= 1 &&
                    width.unwrap() == twf_payload_width(static_cast<int>(num_physical)),
                "plan arguments do not match the gathered rows");
-  RuntimeCheck(wr4 >= 0 && wr4 < 4096, "tile_rho out of range");
+  RuntimeCheck(tile_rows >= 1 && tile_rows <= kTwfCostLimit, "tile_rows must lie in [1, ", kTwfCostLimit, "]");
   const int64_t blocks = std::max<int64_t>(1, std::min<int64_t>((n + kTwfPlanThreads - 1) / kTwfPlanThreads, 132));
   LaunchKernel(static_cast<int>(blocks), kTwfPlanThreads, device_.unwrap()).enable_pdl(pdl != 0)(
       twf_plan_assign_kernel<OutT>, static_cast<const int32_t*>(gathered.data_ptr()),
       num_status.unwrap() == 1 ? static_cast<const int32_t*>(status.data_ptr()) : nullptr,
       static_cast<OutT*>(shared_rank.data_ptr()), n, static_cast<int>(ranks),
       static_cast<int>(rank), static_cast<int>(width.unwrap()), static_cast<int>(num_physical), static_cast<int>(per),
-      static_cast<int>(wr4));
+      static_cast<int>(tile_rows));
 }
 
 }  // namespace

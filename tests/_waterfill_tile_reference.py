@@ -9,10 +9,11 @@ from evenmoe.kernels.p2p import PeerExchange
 from evenmoe.kernels.tile_waterfill import payload_width
 
 COST_LIMIT = 1 << 25
+ROW_WEIGHT4 = 6  # 4 * rho, rho = 1.5
 
 
-def count_rows(physical_ids, num_physical, token_count, tile_rows):
-    """Payload row ``[W]`` int32: rows of the first ``nv`` tokens per physical expert, nv, tile rows."""
+def count_rows(physical_ids, num_physical, token_count):
+    """Payload row ``[W]`` int32: rows of the first ``nv`` tokens per physical expert, nv."""
 
     ids = physical_ids.detach().cpu().to(torch.int64)
     ids = ids if ids.dim() == 2 else ids.reshape(-1, 1)
@@ -28,26 +29,23 @@ def count_rows(physical_ids, num_physical, token_count, tile_rows):
     out = torch.zeros(payload_width(num_physical), dtype=torch.int32)
     out[:num_physical] = torch.bincount(flat, minlength=num_physical).to(torch.int32)
     out[num_physical] = nv
-    out[num_physical + 1] = int(tile_rows)
     return out
 
 
-def plan(gathered, *, num_physical, num_local_physical, rank, rho=1.5, status=0):
-    """Plan ``[5, R]`` int32: quota, nv, routed tiles, routed rows, tile rows."""
+def plan(gathered, *, num_physical, num_local_physical, tile, status=0):
+    """Plan ``[4, R]`` int32: quota, nv, routed tiles, routed rows (every rank computes the same)."""
 
     g = gathered.detach().cpu().to(torch.int64)
     ranks, per = g.shape[0], int(num_local_physical)
     assert num_physical == ranks * per
     nv = g[:, num_physical].tolist()
-    reported = [int(t) for t, n in zip(g[:, num_physical + 1].tolist(), nv) if n > 0 and t > 0]
-    tile = max(int(g[rank, num_physical + 1]), 1) if status != 0 or not reported else max(reported)
     totals = g[:, :num_physical].sum(0).reshape(ranks, per)
     tiles = (-(-totals // tile)).sum(1).tolist()
     rows = totals.sum(1).tolist()
     routed_tiles, routed_rows = list(tiles), list(rows)
     max_tiles, max_rows = max(tiles), max(rows)
     num_full, rem = divmod(sum(nv), tile)
-    wt, wr = 4 * tile, round(4 * rho)
+    wt, wr = 4 * tile, ROW_WEIGHT4
     inc = wt + tile * wr
     cost = [wt * tiles[r] + wr * rows[r] for r in range(ranks)]
     if status != 0 or any(c + (num_full + 1) * inc >= COST_LIMIT or n < 0 for c, n in zip(cost, nv)):
@@ -65,7 +63,7 @@ def plan(gathered, *, num_physical, num_local_physical, rank, rho=1.5, status=0)
             cost[r] += inc
             tiles[r] += 1
             rows[r] += q
-    return torch.tensor([quota, nv, routed_tiles, routed_rows, [tile] * ranks], dtype=torch.int32)
+    return torch.tensor([quota, nv, routed_tiles, routed_rows], dtype=torch.int32)
 
 
 def assign(plan_tensor, rank, num_tokens, local_only=False):
