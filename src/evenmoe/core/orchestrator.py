@@ -108,7 +108,6 @@ class MoELoadBalancer:
         registry: PolicyRegistry | None = None,
         placement_policy: PlacementPolicyConfig | str | None = None,
         a2a_backend: str | None = None,
-        every_rank_routes: bool = False,
         **options: object,
     ) -> MoELoadBalancer:
         """Build the routers one algorithm expression selects.
@@ -127,15 +126,14 @@ class MoELoadBalancer:
         A policy that reads the global rank load or exchanges counts itself
         falls back to its declared fallback when the per-layer collective is
         unsafe: with no ``collectives`` and EP size > 1, or on ``a2a_backend``
-        MegaMoE unless the caller sets ``every_rank_routes``, declaring that
-        every EP rank (an idle one with an empty batch) makes every routing
-        call of every MoE layer.
+        MegaMoE, where every EP rank entering the collective has not been
+        verified.
         """
 
         pipeline = RoutingPipeline.from_value(algorithm, registry=registry)
         if collectives is None and ep_size > 1:
             unsafe = f"no RoutingCollectives for EP size {ep_size}"
-        elif a2a_backend == A2A_MEGAMOE and not every_rank_routes:
+        elif a2a_backend == A2A_MEGAMOE:
             unsafe = "every EP rank entering the collective is not verified on MegaMoE"
         else:
             unsafe = None

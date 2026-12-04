@@ -884,19 +884,6 @@ def test_from_algorithm_keeps_global_waterfill_with_collectives_on_deepep(monkey
 
 
 @pytest.mark.unit
-def test_from_algorithm_keeps_global_waterfill_on_megamoe_when_every_rank_routes(monkeypatch, caplog):
-    monkeypatch.delenv("WATERFILL_LOAD_VIEW")
-    with caplog.at_level("WARNING"):
-        mlb = MoELoadBalancer.from_algorithm(
-            "waterfill", ep_size=2, source_rank=0, experts_per_rank=2,
-            collectives=_RecordingCollectives(torch.zeros(4)), a2a_backend=A2A_MEGAMOE, every_rank_routes=True,
-        )
-
-    assert _waterfill_step(mlb).rank_load == "global"
-    assert not caplog.records
-
-
-@pytest.mark.unit
 @pytest.mark.parametrize(
     ("collectives", "a2a_backend", "reason"),
     [(None, A2A_DEEPEP, "no RoutingCollectives"), ("given", A2A_MEGAMOE, "MegaMoE")],

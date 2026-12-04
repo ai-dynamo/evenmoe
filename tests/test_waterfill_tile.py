@@ -180,14 +180,6 @@ def test_tile_mode_falls_back_where_its_exchange_is_unsafe(monkeypatch, kwargs):
     assert router.tile_mode is None and router.candidates == "routed"
 
 
-def test_tile_mode_runs_on_megamoe_when_every_rank_routes(monkeypatch):
-    monkeypatch.setenv("EVENMOE_WATERFILL_TILE_ROWS", "64")
-    lb = MoELoadBalancer.from_algorithm(
-        "waterfill", ep_size=R, source_rank=1, experts_per_rank=PER, collectives=object(), a2a_backend="megamoe", every_rank_routes=True
-    )
-    assert lb._routing_policies["waterfill"].tile_mode.tile_rows == 64
-
-
 def test_tile_mode_config_errors(monkeypatch):
     tiled = {"tile_rows": 64}
     # The row-level options do not apply to tile mode.
