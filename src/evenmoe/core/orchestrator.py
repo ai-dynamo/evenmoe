@@ -123,10 +123,11 @@ class MoELoadBalancer:
         still overrides it for one call, and the constructor's L1/L2
         compatibility check applies to it. It is not part of ``options``.
 
-        A policy that reads the global rank load falls back to its declared
-        fallback when the per-layer collective is unsafe: with no
-        ``collectives`` and EP size > 1, or on ``a2a_backend`` MegaMoE, where
-        every EP rank entering the collective has not been verified.
+        A policy that reads the global rank load or exchanges counts itself
+        falls back to its declared fallback when the per-layer collective is
+        unsafe: with no ``collectives`` and EP size > 1, or on ``a2a_backend``
+        MegaMoE, where every EP rank entering the collective has not been
+        verified.
         """
 
         pipeline = RoutingPipeline.from_value(algorithm, registry=registry)
@@ -137,7 +138,7 @@ class MoELoadBalancer:
         else:
             unsafe = None
         if unsafe:
-            pipeline = pipeline.without_global_rank_load(unsafe)
+            pipeline = pipeline.without_ep_collective(unsafe)
         context = RouterBuildContext(
             ep_size=ep_size,
             source_rank=source_rank,
@@ -190,6 +191,10 @@ class MoELoadBalancer:
             return spec
         spec = self._registry.lookup(config.name)
         return None if spec is None else spec.resolve(config)
+
+    def _exchanges_counts(self, config: RoutingPolicyConfig) -> bool:
+        spec = self._policy_spec(config)
+        return spec is not None and spec.exchanges_counts
 
     def on_placement_committed(self, placement: PlacementSnapshot) -> None:
         """Notify active policies that a framework placement was committed.
@@ -462,7 +467,12 @@ class MoELoadBalancer:
         policy_values = request.policies or self._routing_pipeline.post_topk_policies
         for policy_value in policy_values:
             policy_config = RoutingPolicyConfig.from_value(policy_value)
-            if not policy_config.should_run_for_stage(request.stage):
+            if not policy_config.should_run_for_stage(request.stage) and not (
+                # A policy that exchanges counts itself is called on every
+                # stage, so every EP rank stays in step; it applies
+                # ``enabled_stages`` itself.
+                not policy_config.is_disabled and self._exchanges_counts(policy_config)
+            ):
                 skipped.append(policy_config.name)
                 continue
             try:
@@ -504,13 +514,13 @@ class MoELoadBalancer:
 
                 # The shared-expert policy levels this rank's own contribution,
                 # so it reads this rank's realised routed load.
-                routed_rank_load = self._rank_load_counter(
+                spec = self._policy_spec(policy_config)
+                routed_rank_load = None if spec is not None and spec.rank_load is None else self._rank_load_counter(
                     current_physical,
                     request.placement,
                     policy_config,
                 )
 
-                spec = self._policy_spec(policy_config)
                 if spec is not None and spec.rank_load == "global":
                     routed_rank_load, active_rank_token_count = self._global_rank_load(
                         routed_rank_load, request

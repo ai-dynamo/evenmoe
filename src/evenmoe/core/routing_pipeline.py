@@ -116,12 +116,14 @@ class RoutingPipeline:
             None,
         )
 
-    def without_global_rank_load(self, reason: str) -> RoutingPipeline:
-        """Swap each ``rank_load="global"`` step that declares a fallback for it."""
+    def without_ep_collective(self, reason: str) -> RoutingPipeline:
+        """Swap each step that needs a per-layer EP collective (``rank_load="global"``
+        or ``exchanges_counts``) and declares a fallback for it."""
 
         steps = tuple(
             _fall_back(step, reason)
-            if step.spec.rank_load == "global" and step.spec.fallback is not None
+            if (step.spec.rank_load == "global" or step.spec.exchanges_counts)
+            and step.spec.fallback is not None
             else step
             for step in self.steps
         )
@@ -228,9 +230,8 @@ class RoutingPipeline:
 def _fall_back(step: _RoutingStep, reason: str) -> _RoutingStep:
     fallback = step.spec.fallback
     assert fallback is not None
-    logger.warning(
-        "%s falls back to rank_load=%r: %s.", step.spec.name, fallback.rank_load, reason
-    )
+    name = step.spec.name + (" (own count exchange)" if step.spec.exchanges_counts else "")
+    logger.warning("%s falls back to rank_load=%r: %s.", name, fallback.rank_load, reason)
     return replace(step, spec=fallback)
 
 

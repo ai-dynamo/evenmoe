@@ -46,6 +46,7 @@ Support below refers to EvenMoE's `main`-branch adapters; serving requires the c
 | | LPLB | ✅ | ✅ |
 | | METRO | ✅ | ✅¹ |
 | | Waterfill | ✅ | ✅ |
+| | Waterfill, tile mode (`tile_rows` > 1) | 🚧² | ❌ |
 | | UltraEP | ✅ | ✅ |
 | | LPLB + Waterfill | ✅ | ✅ |
 | | UltraEP + Waterfill | ✅ | ✅ |
@@ -71,6 +72,8 @@ Prefill change versus EPLB, 8 × H20, SGLang TP8/EP8 + DeepEP, three rounds (sam
 Waterfill slows decode in every combination (GLM-5.3 TPOT +5% to +12% over EPLB at concurrency 8 and 64), so enable it on prefill instances only.
 
 ¹ METRO acts on decode steps and needs the vLLM integration's METRO decode-routing fixes. In vLLM it helps only at small decode batches: on DeepSeek-V3 EP8 (H20) with 64 redundant experts it lowered TPOT by 4.4% at 1 request per rank and raised it from 16 requests per rank. These measurements predate bounded repair. See [vLLM](#vllm).
+
+² DeepEP only; see [Waterfill tile mode](#waterfill-tile-mode-decode).
 
 ## Performance
 
@@ -175,6 +178,10 @@ Keep the launch flags and change the two selectors to switch algorithms:
 | METRO on a fixed placement (drop `--enable-eplb`) | *(omit)* | `metro` |
 
 LPLB requires redundant replicas (`--ep-num-redundant-experts > 0`) and a recorded placement passed via `--init-expert-location` (produced once with `--enable-eplb`). [METRO](https://arxiv.org/abs/2512.09277) assigns each decode step's active replicated experts to ranks so every rank reads as few distinct expert weights as possible, and routes prefill and mixed steps with the static replica rule. It has been validated only on a fixed placement: keep `--ep-num-redundant-experts` and `--init-expert-location`, drop `--enable-eplb`, select `metro`, and retain DeepEP. On up to 32 EP ranks, METRO follows the greedy with at most 32 repair moves that shift experts off the busiest rank; a move never raises the busiest rank's count. Waterfill requires a shared-expert model. To run Waterfill without periodic EPLB, drop `--enable-eplb`/`--eplb-algorithm`, select `waterfill`, and retain DeepEP.
+
+#### Waterfill tile mode (decode)
+
+A grouped GEMM pays for whole `BLOCK_M`-row tiles, so in decode a rank's MoE time follows its tiles, not its rows. `tile_rows` > 1 (policy metadata or `EVENMOE_WATERFILL_TILE_ROWS`; the default 1 is row-level Waterfill, unchanged) makes Waterfill place the shared-expert rows in whole tiles of a plan every rank computes from the exchanged per-expert counts (over NVLink P2P, so the EP group must be on one host; without P2P it routes as local row-level Waterfill). Enable it for decode with the DeepEP backend and set `tile_rows` to the MoE kernel's tile, the same on every rank: 64 for DeepGEMM's masked grouped GEMM on SM90. It requires every EP rank to make every routing call (an idle rank routes an empty batch), at most 32 EP ranks, and no two-batch overlap. `enabled_stages` (for example decode only) gates the plan, not the exchange: the policy is called on every stage, and a call in which a rank with rows is outside the enabled stages keeps every rank's shared rows local, while that rank routes as local row-level Waterfill. After LPLB, without a collectives adapter, on MegaMoE (where every rank routing every call is not verified) and with UltraEP it falls back to `local` row-level Waterfill with a warning. `WATERFILL_LOAD_VIEW` and `WATERFILL_CANDIDATES` do not apply to it: it exchanges the counts itself and may place a shared row on any rank.
 
 ### vLLM
 
