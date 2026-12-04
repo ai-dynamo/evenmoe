@@ -12,7 +12,18 @@ possible. Given the EP-summed per-logical token count:
 3. Active experts held by two or more ranks are visited in ascending logical
    id; each goes to the eligible rank with the lowest load (ties go to the
    lowest rank), which then gains one.
-4. Every routed ``(token, slot)`` of logical ``l`` maps to the chosen copy.
+4. Repair: while the busiest rank is above a lower bound on the optimum
+   (``ceil(active / G)`` or the fixed load, whichever is larger), take the
+   busiest rank ``src`` and the least-loaded rank ``dst`` with
+   ``load[src] - load[dst] >= 2`` that ``src`` can reach, and move one expert
+   from ``src`` to ``dst``. ``src`` reaches ``dst`` directly when one of its
+   experts has a copy on ``dst``, or through one ``mid`` rank: one expert moves
+   ``src -> mid`` and another ``mid -> dst``, so only the two ends change load.
+   Ties go to the lowest ``src``, ``dst``, ``mid`` and logical id. At most
+   :data:`REPAIR_MOVES` steps; each step lowers ``src`` and never raises the
+   busiest rank. Repair runs on up to 32 EP ranks; larger layouts keep the
+   greedy assignment.
+5. Every routed ``(token, slot)`` of logical ``l`` maps to the chosen copy.
 
 The operators take the per-layer tables as plain tensors; the caller owns
 deriving them from a placement. With ``L`` logical experts, ``G`` EP ranks,
@@ -33,6 +44,8 @@ All tables are int32.
 
 from __future__ import annotations
 
+import itertools
+
 import torch
 import triton
 import triton.language as tl
@@ -40,6 +53,12 @@ from torch import Tensor
 
 MAX_RANKS = 128
 """The greedy packs ``(load, rank)`` into one int32 key with 7 rank bits."""
+
+REPAIR_MOVES = 32
+"""Default cap on repair steps after the greedy."""
+
+REPAIR_MAX_RANKS = 32
+"""Largest EP size the repair runs on: one int32 rank bitmask per expert."""
 
 _ROUTE_BLOCK = 256
 
@@ -73,10 +92,11 @@ def metro_assign_reference(
     rep_logical: Tensor,
     rep_phys: Tensor,
     num_replicated: Tensor,
+    moves: int = REPAIR_MOVES,
 ) -> Tensor:
     """Host oracle: ``[L]`` int64 chosen physical id per logical expert.
 
-    It reads the holding ranks off ``rep_phys`` rather than ``rep_mask``, so it
+    ``moves`` caps the repair steps (0 gives the plain greedy). It reads the holding ranks off ``rep_phys`` rather than ``rep_mask``, so it
     also checks the masks the kernel uses.
     """
 
@@ -91,13 +111,45 @@ def metro_assign_reference(
     for logical, rank in enumerate(single):
         if active[logical] and rank >= 0:
             load[rank] += 1
-    for logical, row in zip(logicals, phys):
-        if not active[logical]:
-            continue
-        eligible = [g for g in range(num_ranks) if row[g] >= 0]
-        best = min(eligible, key=lambda g: (load[g], g))
-        load[best] += 1
-        chosen[logical] = row[best]
+    if num_ranks > REPAIR_MAX_RANKS:
+        moves = 0
+    bound = max(-(-sum(active) // num_ranks), max(load))
+    rows = [(l, row) for l, row in zip(logicals, phys) if active[l]]
+    holders = [[g for g in range(num_ranks) if row[g] >= 0] for _, row in rows]
+    owner = []
+    for eligible in holders:
+        owner.append(min(eligible, key=lambda g: (load[g], g)))
+        load[owner[-1]] += 1
+    for _ in range(moves):
+        if max(load) <= bound:
+            break
+        # (src, dst) -> lowest row on src with a copy on dst
+        edge: dict[tuple[int, int], int] = {}
+        for i, eligible in enumerate(holders):
+            for dst in eligible:
+                if dst != owner[i]:
+                    edge.setdefault((owner[i], dst), i)
+        paths: list[tuple[int, int, int, int, tuple[int, ...]]] = []
+        for src in range(num_ranks):
+            for dst in range(num_ranks):
+                if load[src] - load[dst] < 2:
+                    continue
+                if (src, dst) in edge:
+                    paths.append((-load[src], load[dst], src, dst, (src, dst)))
+                    continue
+                mid = [m for m in range(num_ranks) if (src, m) in edge and (m, dst) in edge]
+                if mid:
+                    paths.append((-load[src], load[dst], src, dst, (src, mid[0], dst)))
+        if not paths:
+            break
+        path = min(paths)[-1]
+        moved = [edge[hop] for hop in itertools.pairwise(path)]
+        for i, rank in zip(moved, path[1:]):
+            owner[i] = rank
+        load[path[0]] -= 1
+        load[path[-1]] += 1
+    for (logical, row), rank in zip(rows, owner):
+        chosen[logical] = row[rank]
     return torch.tensor(chosen, dtype=torch.int64)
 
 
@@ -153,6 +205,71 @@ def _metro_greedy(
 
 
 @triton.jit
+def _bit_or(a, b):
+    return a | b
+
+
+@triton.jit
+def _rebuild_edges(edges, x, rank, placed, holders, lanes):
+    row = tl.reduce(tl.where(placed & (rank == x), holders, 0), 0, _bit_or)
+    return tl.where(lanes == x, row & ~(1 << x), edges)
+
+
+@triton.jit
+def _metro_repair(
+    load, rank, placed, holders, rs, lanes, bound, MOVES: tl.constexpr, G_PAD: tl.constexpr
+):
+    """Repair steps of the module docstring on the greedy's ``rank`` per row.
+
+    ``holders`` is each row's rank bitmask (one word: at most 32 ranks).
+    ``edges[x]`` is the bitmask of ranks other than ``x`` that hold a copy of
+    an expert now on ``x``; a step only changes the rows of ``src``, ``mid``
+    and ``dst``, so only their entries are rebuilt.
+    """
+
+    bit = 1 << lanes
+    on_rank = placed[:, None] & (rank[:, None] == lanes[None, :])
+    edges = tl.reduce(tl.where(on_rank, holders[:, None], 0), 0, _bit_or) & ~bit
+    step = 0
+    go = tl.max(load, axis=0) > bound
+    while go:
+        via = ((edges[:, None] >> lanes[None, :]) & 1) != 0
+        reach = edges | (tl.reduce(tl.where(via, edges[None, :], 0), 1, _bit_or) & ~bit)
+        reachable = ((reach[:, None] >> lanes[None, :]) & 1) != 0
+        ok = reachable & (load[:, None] - load[None, :] >= 2)
+        top = tl.max(tl.max(tl.where(ok, load[:, None], -1), axis=1), axis=0)
+        ok &= load[:, None] == top
+        low = tl.min(tl.min(tl.where(ok, load[None, :], 0x7FFFFFFF), axis=1), axis=0)
+        ok &= load[None, :] == low
+        pair = tl.min(
+            tl.min(tl.where(ok, lanes[:, None] * G_PAD + lanes[None, :], 0x7FFFFFFF), axis=1),
+            axis=0,
+        )
+        found = top >= 0
+        src = tl.where(found, pair // G_PAD, 0)
+        dst = tl.where(found, pair % G_PAD, 0)
+        from_src = tl.sum(tl.where(lanes == src, edges, 0), axis=0)
+        direct = ((from_src >> dst) & 1) != 0
+        hop = ((from_src >> lanes) & 1 != 0) & ((edges >> dst) & 1 != 0)
+        mid = tl.where(direct, dst, tl.min(tl.where(hop, lanes, G_PAD), axis=0))
+        first = tl.min(
+            tl.where(placed & (rank == src) & ((holders >> mid) & 1 != 0), rs, 1 << 30), axis=0
+        )
+        second = tl.min(
+            tl.where(placed & (rank == mid) & ((holders >> dst) & 1 != 0), rs, 1 << 30), axis=0
+        )
+        rank = tl.where(found & (rs == first), mid, rank)
+        rank = tl.where(found & (~direct) & (rs == second), dst, rank)
+        load += tl.where(found & (lanes == dst), 1, 0) - tl.where(found & (lanes == src), 1, 0)
+        edges = _rebuild_edges(edges, src, rank, placed, holders, lanes)
+        edges = _rebuild_edges(edges, mid, rank, placed, holders, lanes)
+        edges = _rebuild_edges(edges, dst, rank, placed, holders, lanes)
+        step += 1
+        go = found & (step < MOVES) & (tl.max(load, axis=0) > bound)
+    return rank
+
+
+@triton.jit
 def _metro_route_kernel(
     out_ptr,
     topk_ids_ptr,
@@ -168,6 +285,7 @@ def _metro_route_kernel(
     n_total,
     TOPK: tl.constexpr,
     HAS_GATE: tl.constexpr,
+    MOVES: tl.constexpr,
     NUM_LOGICAL: tl.constexpr,
     L_PAD: tl.constexpr,
     NUM_RANKS: tl.constexpr,
@@ -193,14 +311,14 @@ def _metro_route_kernel(
 
     # Fixed load: active experts held by exactly one rank.
     single = tl.load(single_rank_ptr + ls, mask=l_ok, other=-1)
-    load = tl.histogram(single, G_PAD, mask=active & (single >= 0))
+    fixed = tl.histogram(single, G_PAD, mask=active & (single >= 0))
     tl.store(
         chosen_phys_ptr + ls,
         tl.load(default_physical_ptr + ls, mask=l_ok, other=-1),
         mask=l_ok,
     )
     rank = _metro_greedy(
-        load,
+        fixed,
         rep_active,
         rs,
         mask0,
@@ -212,6 +330,11 @@ def _metro_route_kernel(
         WORDS,
     )
     placed = rep_active & (rank >= 0)
+    if MOVES > 0:
+        num_active = tl.sum(active.to(tl.int32), axis=0)
+        bound = tl.maximum((num_active + NUM_RANKS - 1) // NUM_RANKS, tl.max(fixed, axis=0))
+        load = fixed + tl.histogram(rank, G_PAD, mask=placed)
+        rank = _metro_repair(load, rank, placed, mask0, rs, lanes, bound, MOVES, G_PAD)
     physical = tl.load(
         rep_phys_ptr + rs * NUM_RANKS + tl.where(placed, rank, 0), mask=placed, other=-1
     )
@@ -256,6 +379,8 @@ def metro_route(
     ``num_token_non_padded`` (a one-element int tensor) come back as -1. On
     CUDA the assignment and the mapping run in one launch. Table shapes are
     described in the module docstring; ``L``, ``G`` and ``C`` are read off them.
+    Repair runs at most :data:`REPAIR_MOVES` steps, and only on up to
+    :data:`REPAIR_MAX_RANKS` EP ranks.
     """
 
     num_logical = int(default_physical.numel())
@@ -312,6 +437,7 @@ def metro_route(
         flat.numel(),
         TOPK=int(logical_topk_ids.shape[-1]) if logical_topk_ids.dim() > 1 else 1,
         HAS_GATE=has_gate,
+        MOVES=REPAIR_MOVES if num_ranks <= REPAIR_MAX_RANKS else 0,
         NUM_LOGICAL=num_logical,
         L_PAD=triton.next_power_of_2(num_logical),
         NUM_RANKS=num_ranks,

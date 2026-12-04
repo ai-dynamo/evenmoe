@@ -9,7 +9,8 @@ uses the EP-wide active set of each layer to send every active replicated
 expert to exactly one rank, choosing ranks greedily so the per-rank count of
 active experts stays even. Every rank derives the same choice from the same
 all-reduced count and the same tables, so no further coordination is needed.
-See :mod:`evenmoe.kernels.ops.metro` for the algorithm.
+A bounded repair then moves experts off the busiest rank where the greedy left
+it above a lower bound. See :mod:`evenmoe.kernels.ops.metro` for the algorithm.
 
 The tables come from the physical-to-logical map, which is the same on every
 EP rank. A framework may narrow ``logical_to_physical_candidates`` to the
