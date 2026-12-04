@@ -124,26 +124,29 @@ class MoELoadBalancer:
         compatibility check applies to it. It is not part of ``options``.
 
         A policy that reads the global rank load or exchanges counts itself
-        falls back to its declared fallback when the per-layer collective is
-        unsafe: with no ``collectives`` and EP size > 1, or on ``a2a_backend``
-        MegaMoE, where every EP rank entering the collective has not been
-        verified.
+        falls back to its declared fallback with no ``collectives`` and EP
+        size > 1. On ``a2a_backend`` MegaMoE, where every EP rank entering the
+        collective has not been verified, a policy reading the global rank load
+        falls back; one that exchanges counts itself is kept and is told the
+        backend (``RouterBuildContext.a2a_backend``).
         """
 
         pipeline = RoutingPipeline.from_value(algorithm, registry=registry)
         if collectives is None and ep_size > 1:
-            unsafe = f"no RoutingCollectives for EP size {ep_size}"
+            pipeline = pipeline.without_ep_collective(f"no RoutingCollectives for EP size {ep_size}")
         elif a2a_backend == A2A_MEGAMOE:
-            unsafe = "every EP rank entering the collective is not verified on MegaMoE"
-        else:
-            unsafe = None
-        if unsafe:
-            pipeline = pipeline.without_ep_collective(unsafe)
+            # A policy's own exchange cannot hang (it times out) and the policy
+            # is told the backend, so only the orchestrator's collective goes.
+            pipeline = pipeline.without_ep_collective(
+                "every EP rank entering the collective is not verified on MegaMoE",
+                keep_own_exchange=True,
+            )
         context = RouterBuildContext(
             ep_size=ep_size,
             source_rank=source_rank,
             experts_per_rank=experts_per_rank,
             options=options,
+            a2a_backend=a2a_backend,
         )
         routers: dict[str, TokenRouter] = {}
         for step in pipeline.steps:

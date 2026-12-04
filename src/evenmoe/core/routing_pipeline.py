@@ -116,13 +116,17 @@ class RoutingPipeline:
             None,
         )
 
-    def without_ep_collective(self, reason: str) -> RoutingPipeline:
+    def without_ep_collective(self, reason: str, *, keep_own_exchange: bool = False) -> RoutingPipeline:
         """Swap each step that needs a per-layer EP collective (``rank_load="global"``
-        or ``exchanges_counts``) and declares a fallback for it."""
+        or, unless ``keep_own_exchange``, ``exchanges_counts``) and declares a
+        fallback for it."""
 
         steps = tuple(
             _fall_back(step, reason)
-            if (step.spec.rank_load == "global" or step.spec.exchanges_counts)
+            if (
+                step.spec.rank_load == "global"
+                or (step.spec.exchanges_counts and not keep_own_exchange)
+            )
             and step.spec.fallback is not None
             else step
             for step in self.steps

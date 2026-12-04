@@ -122,6 +122,8 @@ class RouterBuildContext:
     source_rank: int
     experts_per_rank: int
     options: Mapping[str, object] = field(default_factory=dict)
+    a2a_backend: str | None = None
+    """The dispatch backend the routers run with (``A2A_DEEPEP``, ...), if known."""
 
 
 @dataclass(frozen=True)
@@ -150,8 +152,10 @@ class RoutingPolicySpec:
     ``exchanges_counts`` declares a router that runs its own EP-wide exchange
     in every routing call, so every EP rank must make every call: the
     orchestrator calls it on every stage and the router applies
-    ``enabled_stages`` itself. It is unsafe wherever the ``rank_load="global"``
-    collective is.
+    ``enabled_stages`` itself. It is unsafe without collectives. On MegaMoE,
+    where an idle rank does not make every routing call, it is kept, and the
+    router (told the backend through :class:`RouterBuildContext`) limits its
+    exchange to the calls every rank makes.
 
     ``fallback`` is the declaration to run instead when this one cannot: an
     ``incompatible_with`` policy is selected, or (for ``rank_load="global"`` or

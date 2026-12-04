@@ -168,16 +168,30 @@ def test_tile_mode_capabilities_knobs_and_composition(monkeypatch):
     assert ROUTING_POLICY.resolve(RoutingPolicyConfig("waterfill", metadata={"tile_rows": 1})).rank_load == "global"
 
 
-@pytest.mark.parametrize(
-    "kwargs",
-    [{"collectives": object(), "a2a_backend": "megamoe"}, {"collectives": None}],
-    ids=["megamoe", "no-collectives"],
-)
-def test_tile_mode_falls_back_where_its_exchange_is_unsafe(monkeypatch, kwargs):
+def test_tile_mode_falls_back_without_collectives(monkeypatch):
     monkeypatch.setenv("EVENMOE_WATERFILL_TILE_ROWS", "64")
-    lb = MoELoadBalancer.from_algorithm("waterfill", ep_size=R, source_rank=1, experts_per_rank=PER, **kwargs)
+    lb = MoELoadBalancer.from_algorithm("waterfill", ep_size=R, source_rank=1, experts_per_rank=PER, collectives=None)
     router = lb._routing_policies["waterfill"]
     assert router.tile_mode is None and router.candidates == "routed"
+
+
+@pytest.mark.parametrize("a2a_backend", ["deepep", "megamoe", None])
+def test_tile_mode_on_megamoe_exchanges_only_in_decode_graph_capture(monkeypatch, a2a_backend):
+    monkeypatch.setenv("EVENMOE_WATERFILL_TILE_ROWS", "64")
+    lb = MoELoadBalancer.from_algorithm(
+        "waterfill", ep_size=R, source_rank=1, experts_per_rank=PER, collectives=object(), a2a_backend=a2a_backend
+    )
+    tile_mode = lb._routing_policies["waterfill"].tile_mode
+    assert tile_mode is not None and tile_mode.decode_graphs_only == (a2a_backend == "megamoe")
+    x = _batch(7, 4)
+    capturing = [False]
+    monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: capturing[0])
+    for capture in (False, True):
+        capturing[0] = capture
+        for stage in (None, *RoutingStage):
+            req = RoutingRequest(layer_id=0, logical_topk_ids=x, topk_weights=torch.rand(4, K), stage=stage)
+            want = a2a_backend != "megamoe" or (capture and stage is RoutingStage.DECODE)
+            assert tile_mode.exchanges(req) == want
 
 
 def test_tile_mode_config_errors(monkeypatch):
