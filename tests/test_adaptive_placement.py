@@ -20,9 +20,11 @@ from evenmoe.core.types import (
 )
 from evenmoe.policies.l1.adaptive import (
     AdaptivePlacementPlanner,
+    covariance_pack_layers,
     maps_from_physical_to_logical,
     rank_imbalance,
     relabel_to_committed,
+    sample_rank_imbalance,
 )
 from evenmoe.policies.l1.eplb import EPLBPlacementPlanner
 
@@ -562,6 +564,14 @@ def test_tunables_are_validated():
         {"update_cost_rows": -1.0},
         {"slot_cost_rows": -1.0},
         {"min_rows_per_slot": -1.0},
+        {"cov_min_samples": -1},
+        {"cov_max_samples": 1},
+        {"cov_min_gain": -0.1},
+        {"cov_rel_gain": -0.1},
+        {"cov_shrinkage": -1.0},
+        {"cov_beta_std": -0.1},
+        {"cov_cooldown_samples": -1},
+        {"cov_check_gap_samples": -1},
     ):
         with pytest.raises(ValueError, match="Adaptive placement needs"):
             adaptive_plan(counts, **kw)
@@ -575,10 +585,16 @@ def test_tunables_come_from_the_constructor_else_the_environment(monkeypatch):
         100.0,
         "auto",
     )
+    assert (defaults.cov_min_samples, defaults.cov_max_samples, defaults.cov_min_gain) == (
+        14,
+        128,
+        0.03,
+    )
     monkeypatch.setenv("EVENMOE_ADAPTIVE_RECENT_CHECKS", "6")
     monkeypatch.setenv("EVENMOE_ADAPTIVE_DRIFT_THRESHOLD", "1.2")
+    monkeypatch.setenv("EVENMOE_ADAPTIVE_COV_MIN_SAMPLES", "24")
     tun = AdaptivePlacementPlanner(drift_threshold=1.3).tunables()
-    assert (tun.recent_checks, tun.drift_threshold) == (6, 1.3)
+    assert (tun.recent_checks, tun.drift_threshold, tun.cov_min_samples) == (6, 1.3, 24)
 
 
 def test_only_a_check_that_moves_something_logs_at_info(caplog):
@@ -658,3 +674,120 @@ def test_a_framework_that_never_passes_the_committed_placement_is_warned_once(ca
         for _ in range(4):  # startup, then three rebalances without it
             planner.plan(request)
     assert sum("does not pass PlacementRequest.current" in r.message for r in caplog.records) == 1
+
+
+def _coactivated_windows(
+    *,
+    num_windows: int,
+    samples_per_window: int = 4,
+    coactive_layers: tuple[int, ...] = (0, 3),
+) -> tuple[torch.Tensor, list[torch.Tensor]]:
+    """Traffic with uniform per-window means yet strong per-sample co-activation.
+
+    On ``coactive_layers``, experts ``4*r .. 4*r+3`` fire together on sample
+    ``s % 4 == r`` while the committed placement puts those exact four experts
+    on rank ``r``. Every expert has the exact same mean across each window, so
+    mean-only paths see rank imbalance 1.00 while per-sample imbalance is high.
+    """
+
+    assert samples_per_window % EP == 0
+    # Committed placement: rank r holds [4*r..4*r+3] plus a second replica of
+    # 4*((r+1)%EP), so every rank carries 4.0 logical-expert equivalents (exact
+    # mean imbalance 1.00) with no duplicate expert on any rank.
+    row = [e for r in range(EP) for e in (*range(4 * r, 4 * (r + 1)), 4 * ((r + 1) % EP))]
+    committed = torch.tensor([row for _ in range(LAYERS)], dtype=torch.int64)
+    windows: list[torch.Tensor] = []
+    for _ in range(num_windows):
+        win = torch.full((samples_per_window, LAYERS, LOGICAL), 100.0)
+        for s in range(samples_per_window):
+            burst_rank = s % EP
+            for layer in coactive_layers:
+                win[s, layer, 4 * burst_rank : 4 * (burst_rank + 1)] = 600.0
+        windows.append(win)
+    return committed, windows
+
+
+def test_covariance_path_reduces_per_sample_imbalance_with_balanced_means():
+    coactive = (0, 3)
+    committed, windows = _coactivated_windows(num_windows=6, coactive_layers=coactive)
+    # Mean imbalance is ~1.0 on every layer, so mean-only adaptive moves nothing.
+    disabled = planner_for_tests(cov_min_samples=0, **GATE_OFF)
+    assert moves(run_checks(disabled, committed, windows)) == [()] * len(windows)
+
+    planner = planner_for_tests(**GATE_OFF)
+    plans = run_checks(planner, committed, windows)
+    assert moves(plans) == [(), (), (), (), coactive, ()]
+    meta = plans[4].metadata
+    assert meta["fast_layers"] == ()
+    assert meta["cov_layers"] == coactive
+    out = plans[4].physical_to_logical_map
+    for layer in range(LAYERS):
+        if layer not in coactive:
+            assert torch.equal(out[layer], committed[layer])
+    held_out = windows[-1].to(torch.float64).permute(1, 0, 2)
+    before = sample_rank_imbalance(committed[list(coactive)], held_out[list(coactive)], EP)
+    after = sample_rank_imbalance(out[list(coactive)], held_out[list(coactive)], EP)
+    assert bool((after < before - 0.3).all())
+
+
+def test_covariance_path_ignores_uncorrelated_noise():
+    row = [e for r in range(EP) for e in (*range(4 * r, 4 * (r + 1)), 4 * ((r + 1) % EP))]
+    committed = torch.tensor([row for _ in range(LAYERS)], dtype=torch.int64)
+    windows = []
+    for i in range(8):
+        gen = torch.Generator().manual_seed(100 + i)
+        windows.append(torch.randint(80, 120, (4, LAYERS, LOGICAL), generator=gen).float())
+    planner = planner_for_tests(**GATE_OFF)
+    assert moves(run_checks(planner, committed, windows)) == [()] * len(windows)
+
+
+def test_covariance_pack_layers_multi_node_and_hierarchical_invariants():
+    num_layers, num_samples, num_experts = 2, 16, 16
+    num_physical, ep_size, num_nodes, num_groups = 20, 4, 2, 4
+    group_size = num_experts // num_groups
+    samples = torch.full((num_layers, num_samples, num_experts), 10.0, dtype=torch.float64)
+    # Co-activate pairs of groups and experts within each group across samples.
+    for s in range(num_samples):
+        g = s % num_groups
+        samples[:, s, g * group_size : (g + 1) * group_size] = 80.0
+    samples = samples / samples.sum(-1, keepdim=True)
+
+    for hierarchical in (False, True):
+        p2l = covariance_pack_layers(
+            samples,
+            num_physical,
+            ep_size,
+            num_nodes=num_nodes,
+            num_groups=num_groups,
+            hierarchical=hierarchical,
+        )
+        assert p2l.shape == (num_layers, num_physical)
+        l2p, count = maps_from_physical_to_logical(p2l, num_experts)
+        assert bool((count >= 1).all())
+        assert int(count[0].sum()) == num_physical
+        assert l2p.shape[:2] == (num_layers, num_experts)
+        if hierarchical:
+            # Every expert group must reside on a single node (group-limited routing).
+            per_node = num_physical // num_nodes
+            for layer in range(num_layers):
+                node0_groups = {int(e) // group_size for e in p2l[layer, :per_node].tolist()}
+                node1_groups = {int(e) // group_size for e in p2l[layer, per_node:].tolist()}
+                assert node0_groups.isdisjoint(node1_groups)
+                assert len(node0_groups) == num_groups // num_nodes
+
+
+def test_covariance_path_is_deterministic_and_fast_replan_resets_cov_history():
+    committed, windows = _coactivated_windows(num_windows=6, coactive_layers=(0, 3))
+    p1 = run_checks(planner_for_tests(**GATE_OFF), committed, windows)
+    p2 = run_checks(planner_for_tests(**GATE_OFF), committed, windows)
+    for a, b in zip(p1, p2):
+        assert torch.equal(a.physical_to_logical_map, b.physical_to_logical_map)
+        assert a.metadata["cov_layers"] == b.metadata["cov_layers"]
+
+    # A fast-path replan records the restart sample sequence for the replanned layers.
+    recorded, base_committed, drifted = recorded_and_drifted()
+    planner = planner_for_tests(**GATE_OFF)
+    run_checks(planner, base_committed, [recorded, recorded * 2, drifted, drifted * 2])
+    assert set(planner._cov_reset_seq) == set(DRIFTED)
+    for layer in DRIFTED:
+        assert planner._cov_reset_seq[layer] == 12
