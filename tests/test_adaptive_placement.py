@@ -915,6 +915,32 @@ def test_covariance_cooldown_and_non_divisible_nodes_and_zero_load_layer():
     assert cov_checks == [4]
 
 
+def test_covariance_check_gap_throttles_even_when_cost_gate_holds_back(monkeypatch):
+    # A sub-threshold worth_rows must still advance _cov_last_check_seq so the
+    # expensive packing solver is throttled instead of running every window.
+    import evenmoe.policies.l1.adaptive as adaptive_mod
+
+    checked_windows: set[int] = set()
+    cur_win = -1
+    orig_pack = adaptive_mod.covariance_pack_layers
+
+    def counted_pack(*args, **kwargs):
+        checked_windows.add(cur_win)
+        return orig_pack(*args, **kwargs)
+
+    monkeypatch.setattr(adaptive_mod, "covariance_pack_layers", counted_pack)
+    committed, windows = _coactivated_windows(num_windows=8, coactive_layers=(0, 3))
+    planner = planner_for_tests(update_cost_rows=1e9, slot_cost_rows=0.0)
+    plans = []
+    for i, win in enumerate(windows):
+        cur_win = i
+        plans.append(planner.plan(adaptive_request(win, snapshots(committed))))
+    assert moves(plans) == [()] * len(windows)
+    # Without advancing _cov_last_check_seq, windows 4, 5, 6, 7 would all run.
+    assert checked_windows == {4}
+    assert plans[4].metadata["worth_rows"] > 0.0
+
+
 def test_covariance_path_end_to_end_multi_node_hierarchical_and_cost_gate():
     # 2 nodes x 2 ranks/node, 4 groups of 4 experts; co-activate groups (0,1) and (2,3)
     # on layer 0 so node-level + rank-level hierarchical covariance packing cuts imbalance

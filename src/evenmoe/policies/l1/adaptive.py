@@ -1027,7 +1027,6 @@ class AdaptivePlacementPlanner(PlacementPlanner):
         chosen: dict[int, Tensor] = {}
         moved_by_layer: dict[int, int] = {}
         worth_rows = 0.0
-        cov_worth_rows = 0.0
         for layer, fresh in proposals.items():
             relabelled = torch.tensor(
                 relabel_to_committed(
@@ -1046,8 +1045,6 @@ class AdaptivePlacementPlanner(PlacementPlanner):
             if worth > 0:
                 chosen[layer], moved_by_layer[layer] = relabelled, moved_slots
                 worth_rows += worth
-                if layer in cov_layers:
-                    cov_worth_rows += worth
         if worth_rows <= tun.update_cost_rows:
             chosen, moved_by_layer = {}, {}
         replanned = sorted(chosen)
@@ -1063,10 +1060,7 @@ class AdaptivePlacementPlanner(PlacementPlanner):
         if cov_replanned:
             self._cov_moves += 1
             self._cov_last_move_seq = self._sample_seq
-            self._cov_last_check_seq = self._sample_seq
-        elif cov_checked and cov_worth_rows <= 0.0:
-            # Throttle idle covariance checks; positive-worth deferred layers
-            # stay eligible to accumulate or piggyback on the next update.
+        if cov_checked:
             self._cov_last_check_seq = self._sample_seq
 
         out = committed.clone()
