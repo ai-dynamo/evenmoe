@@ -572,6 +572,7 @@ def test_tunables_are_validated():
         {"cov_beta_std": -0.1},
         {"cov_cooldown_samples": -1},
         {"cov_check_gap_samples": -1},
+        {"cov_min_samples": 16, "cov_max_samples": 8},
     ):
         with pytest.raises(ValueError, match="Adaptive placement needs"):
             adaptive_plan(counts, **kw)
@@ -784,10 +785,207 @@ def test_covariance_path_is_deterministic_and_fast_replan_resets_cov_history():
         assert torch.equal(a.physical_to_logical_map, b.physical_to_logical_map)
         assert a.metadata["cov_layers"] == b.metadata["cov_layers"]
 
-    # A fast-path replan records the restart sample sequence for the replanned layers.
+    # A fast-path replan records the restart sample sequence for the replanned layers
+    # and prevents pre-switch co-activation samples from triggering cov right after.
     recorded, base_committed, drifted = recorded_and_drifted()
     planner = planner_for_tests(**GATE_OFF)
     run_checks(planner, base_committed, [recorded, recorded * 2, drifted, drifted * 2])
     assert set(planner._cov_reset_seq) == set(DRIFTED)
     for layer in DRIFTED:
         assert planner._cov_reset_seq[layer] == 12
+    # The next window has only 8 post-switch samples (< cov_min_samples=14) for DRIFTED.
+    follow = planner.plan(
+        adaptive_request(drifted, snapshots(base_committed)),
+    )
+    assert not (set(follow.metadata["cov_layers"]) & set(DRIFTED))
+
+
+def test_covariance_path_rejects_single_window_coactivated_burst():
+    committed, coactive_wins = _coactivated_windows(num_windows=1, coactive_layers=(0, 3))
+    calm = torch.full((4, LAYERS, LOGICAL), 100.0)
+    # One co-activated burst window surrounded by calm traffic must move nothing.
+    windows = [calm, calm, coactive_wins[0], calm, calm, calm, calm]
+    planner = planner_for_tests(**GATE_OFF)
+    assert moves(run_checks(planner, committed, windows)) == [()] * len(windows)
+
+
+def test_covariance_path_handles_zero_redundancy_and_2d_single_sample_windows():
+    # Zero redundant experts (num_physical == num_logical == 16) + 2D [L, E] inputs.
+    topo_no_red = PlacementTopology(
+        num_physical_experts=LOGICAL,
+        num_local_physical_experts=LOGICAL // EP,
+        num_groups=1,
+        num_nodes=1,
+    )
+    committed = torch.arange(LOGICAL, dtype=torch.int64).unsqueeze(0).expand(LAYERS, -1).clone()
+    l2p, cnt = maps_from_physical_to_logical(committed, LOGICAL)
+    cur_snaps = {
+        layer: PlacementSnapshot(
+            layer_id=layer,
+            num_logical_experts=LOGICAL,
+            num_physical_experts=LOGICAL,
+            ep_size=EP,
+            num_local_physical_experts=LOGICAL // EP,
+            physical_to_logical_map=committed[layer],
+            logical_to_physical_candidates=l2p[layer],
+            logical_to_physical_count=cnt[layer],
+        )
+        for layer in range(LAYERS)
+    }
+    planner = planner_for_tests(
+        drift_threshold=100.0, cov_min_samples=8, recent_checks=2, **GATE_OFF
+    )
+    moved_any = False
+    for s in range(12):
+        # 2D [layers, experts] integer counts: rank s%EP bursts on layer 0.
+        counts_2d = torch.full((LAYERS, LOGICAL), 100, dtype=torch.int64)
+        burst_rank = s % EP
+        counts_2d[0, 4 * burst_rank : 4 * (burst_rank + 1)] = 600
+        req = PlacementRequest(
+            stats=PlacementStats(logical_count=counts_2d),
+            topology=topo_no_red,
+            policy=PlacementPolicyConfig(name="adaptive"),
+            current=cur_snaps,
+        )
+        plan = planner.plan(req)
+        if plan.metadata["cov_layers"]:
+            moved_any = True
+            assert plan.metadata["cov_layers"] == (0,)
+            # Update committed snaps after move.
+            out = plan.physical_to_logical_map
+            l2p_o, cnt_o = maps_from_physical_to_logical(out, LOGICAL)
+            cur_snaps = {
+                layer: PlacementSnapshot(
+                    layer_id=layer,
+                    num_logical_experts=LOGICAL,
+                    num_physical_experts=LOGICAL,
+                    ep_size=EP,
+                    num_local_physical_experts=LOGICAL // EP,
+                    physical_to_logical_map=out[layer],
+                    logical_to_physical_candidates=l2p_o[layer],
+                    logical_to_physical_count=cnt_o[layer],
+                )
+                for layer in range(LAYERS)
+            }
+    assert moved_any
+
+
+def test_covariance_burst_aware_replication_gives_extra_replicas_to_bursty_experts():
+    # Every expert has identical mean load (100), but expert 0 is bursty (0 or 200)
+    # while experts 1..15 are constant (100). With beta_std > 0, expert 0 gets
+    # extra replicas; with beta_std == 0, mean-only ties go arbitrarily by id/tie.
+    samples = torch.full((1, 16, LOGICAL), 100.0, dtype=torch.float64)
+    samples[0, ::2, 15] = 300.0
+    samples[0, 1::2, 15] = 0.0
+    samples[0, :, :15] = 150.0  # identical mean=150 for expert 15 and 0..14!
+    samples = samples / samples.sum(-1, keepdim=True)
+    p_burst = covariance_pack_layers(samples, PHYSICAL, EP, beta_std=1.0)
+    p_mean = covariance_pack_layers(samples, PHYSICAL, EP, beta_std=0.0)
+    _, cnt_burst = maps_from_physical_to_logical(p_burst, LOGICAL)
+    _, cnt_mean = maps_from_physical_to_logical(p_mean, LOGICAL)
+    assert int(cnt_burst[0, 15]) > int(cnt_mean[0, 15])
+
+
+def test_covariance_cooldown_and_non_divisible_nodes_and_zero_load_layer():
+    # 1. Non-divisible ep_size % num_nodes != 0 must not corrupt placement or relabelling.
+    samples = torch.rand((2, 8, 12), dtype=torch.float64) + 0.1
+    p2l = covariance_pack_layers(samples, num_physical=15, ep_size=3, num_nodes=2)
+    assert p2l.shape == (2, 15)
+    _, cnt = maps_from_physical_to_logical(p2l, 12)
+    assert bool((cnt >= 1).all()) and int(cnt[0].sum()) == 15
+    relabelled = relabel_to_committed(p2l[0].tolist(), p2l[1].tolist(), ep_size=3, num_nodes=2)
+    assert Counter(relabelled) == Counter(p2l[0].tolist())
+    with pytest.raises(ValueError, match="num_physical"):
+        covariance_pack_layers(samples, num_physical=8, ep_size=4)
+
+    # 2. Single-sample input and zero-load samples do not produce NaN.
+    one_sample = torch.zeros((1, 1, LOGICAL), dtype=torch.float64)
+    assert torch.equal(
+        sample_rank_imbalance(torch.arange(LOGICAL).unsqueeze(0), one_sample, EP),
+        torch.ones(1, dtype=torch.float64),
+    )
+    p_one = covariance_pack_layers(one_sample, PHYSICAL, EP)
+    assert p_one.shape == (1, PHYSICAL)
+
+    # 3. Cooldown prevents back-to-back covariance moves even if traffic changes again.
+    committed, windows = _coactivated_windows(num_windows=8, coactive_layers=(0, 3))
+    planner = planner_for_tests(cov_cooldown_samples=100, **GATE_OFF)
+    plans = run_checks(planner, committed, windows)
+    cov_checks = [i for i, p in enumerate(plans) if p.metadata["cov_layers"]]
+    assert cov_checks == [4]
+
+
+def test_covariance_path_end_to_end_multi_node_hierarchical_and_cost_gate():
+    # 2 nodes x 2 ranks/node, 4 groups of 4 experts; co-activate groups (0,1) and (2,3)
+    # on layer 0 so node-level + rank-level hierarchical covariance packing cuts imbalance
+    # while keeping each expert group intact on a single node after relabelling.
+    topo_h = PlacementTopology(
+        num_physical_experts=PHYSICAL,
+        num_local_physical_experts=LOCAL,
+        num_groups=4,
+        num_nodes=2,
+    )
+    # Committed puts groups {0,1} on node 0 and {2,3} on node 1, each group on 1 rank.
+    row = [
+        *([0, 1, 2, 3, 4]),  # rank 0 (node 0)
+        *([4, 5, 6, 7, 0]),  # rank 1 (node 0)
+        *([8, 9, 10, 11, 12]),  # rank 2 (node 1)
+        *([12, 13, 14, 15, 8]),  # rank 3 (node 1)
+    ]
+    committed = torch.tensor([row for _ in range(LAYERS)], dtype=torch.int64)
+    windows = []
+    for _ in range(6):
+        win = torch.full((4, LAYERS, LOGICAL), 100.0)
+        for s in range(4):
+            # Groups 0 and 1 fire together on even samples; groups 2 and 3 on odd samples.
+            if s % 2 == 0:
+                win[s, 0, 0:8] = 600.0
+            else:
+                win[s, 0, 8:16] = 600.0
+        windows.append(win)
+
+    l2p, cnt = maps_from_physical_to_logical(committed, LOGICAL)
+    cur = {
+        layer: PlacementSnapshot(
+            layer_id=layer,
+            num_logical_experts=LOGICAL,
+            num_physical_experts=PHYSICAL,
+            ep_size=EP,
+            num_local_physical_experts=LOCAL,
+            physical_to_logical_map=committed[layer],
+            logical_to_physical_candidates=l2p[layer],
+            logical_to_physical_count=cnt[layer],
+        )
+        for layer in range(LAYERS)
+    }
+    planner = AdaptivePlacementPlanner(
+        base="deepseek_hierarchical",
+        min_rows_per_slot=0.0,
+        update_cost_rows=100.0,
+        slot_cost_rows=1.0,
+    )
+    moved_plan = None
+    for win in windows:
+        plan = planner.plan(
+            PlacementRequest(
+                stats=PlacementStats(logical_count=win),
+                topology=topo_h,
+                policy=PlacementPolicyConfig(name="adaptive"),
+                current=cur,
+            )
+        )
+        if plan.metadata["cov_layers"]:
+            moved_plan = plan
+            break
+    assert moved_plan is not None
+    assert moved_plan.metadata["cov_layers"] == (0,)
+    out_l0 = moved_plan.physical_to_logical_map[0].tolist()
+    per_node = PHYSICAL // 2
+    node0_groups = {e // 4 for e in out_l0[:per_node]}
+    node1_groups = {e // 4 for e in out_l0[per_node:]}
+    assert node0_groups.isdisjoint(node1_groups)
+    assert len(node0_groups) == 2
+    # Sample imbalance on layer 0 dropped substantially.
+    assert moved_plan.metadata["sample_imbalance_after"][0] < (
+        moved_plan.metadata["sample_imbalance_before"][0] - 0.1
+    )

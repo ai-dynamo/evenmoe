@@ -22,25 +22,26 @@ only when one of three causal confirmations passes:
   re-planned from this window and its history restarts there. A burst inside
   one window does not carry over into the next, so it moves nothing; a switch
   moves a layer once, from the first window entirely after it;
-* slow path, for gradual drift: once ``recent_checks`` windows are in, a layer
-  whose imbalance over everything seen exceeds ``threshold`` is re-planned if
-  a plan fitted on the older windows (decaying with half-life
+* slow path, for gradual drift: once more than ``recent_checks`` windows are
+  in, a layer whose imbalance over everything seen exceeds ``threshold`` is
+  re-planned if a plan fitted on the older windows (decaying with half-life
   ``half_life_checks`` checks) beats the committed placement on the recent
   windows by ``min_gain``. The new plan is fitted on all of them;
 * covariance path, for stationary-mean burst and co-activation variance: even
   when every rank's long-run mean load is balanced, experts that fire together
   on the same forward passes or burst far above their mean create large
-  per-step rank imbalance. Once ``recent_checks`` windows and at least
-  ``cov_min_samples`` individual forward samples are collected (from the same
-  check the slow path starts), any layer not already proposed by the fast or
-  slow paths whose per-sample rank imbalance exceeds ``threshold`` is tested
+  per-step rank imbalance. Once more than ``recent_checks`` windows and at
+  least ``cov_min_samples`` individual forward samples are collected (from the
+  same check the slow path starts), any layer not already proposed by the fast
+  or slow paths whose per-sample rank imbalance exceeds ``threshold`` is tested
   with window-aligned 2-fold cross-validation using burst-aware replication
-  (``mean + cov_beta_std * std``) and Ledoit-Wolf-shrunk covariance packing
-  (minimising inner products between packed expert load histories across nodes
-  and ranks). Per-window median held-out gains keep single-window bursts from
-  triggering moves; layers whose held-out per-sample gain clears
-  ``max(min_gain, cov_min_gain)`` and ``cov_rel_gain`` of the excess enter the
-  cost gate.
+  (``mean + cov_beta_std * std``) and fixed-intensity shrinkage covariance
+  packing (shrinking sample deviations toward the mean by
+  ``sqrt(S / (S + cov_shrinkage))`` and minimising inner products between
+  packed expert load histories across nodes and ranks). Per-window median
+  held-out gains keep single-window bursts from triggering moves; layers whose
+  held-out per-sample gain clears ``max(min_gain, cov_min_gain)`` and
+  ``cov_rel_gain`` of the excess enter the cost gate.
 
 A re-plan costs time too, so the confirmed layers then pass a cost gate, in
 rows of MoE work (one row is one token routed to one expert on one rank; MoE
@@ -210,11 +211,11 @@ def sample_rank_imbalance(physical_to_logical: Tensor, samples: Tensor, ep_size:
     """
 
     p2l = physical_to_logical.to(torch.int64)
-    x = samples.to(torch.float64)
+    x = samples.to(device=p2l.device, dtype=torch.float64)
     num_layers, num_samples, num_logical = x.shape
     num_physical = p2l.shape[1]
     local = num_physical // ep_size
-    replicas = torch.zeros((num_layers, num_logical), dtype=torch.float64)
+    replicas = torch.zeros((num_layers, num_logical), dtype=torch.float64, device=p2l.device)
     replicas.scatter_add_(1, p2l, torch.ones_like(p2l, dtype=torch.float64))
     idx = p2l.unsqueeze(1).expand(num_layers, num_samples, num_physical)
     per_slot = torch.gather(x / replicas.clamp_min(1.0).unsqueeze(1), 2, idx)
@@ -256,11 +257,11 @@ def _cov_pack_slots_batch(
     for t in range(num_slots):
         expert = slots[:, t]
         vec = svec[:, t]
-        dots = torch.bmm(pack_load, vec.unsqueeze(-1)).squeeze(-1)
+        dots = (pack_load * vec.unsqueeze(1)).sum(dim=-1)
         full = pack_cnt >= capacity
         dup = has_expert[ar, :, expert]
         has_fresh = ((~full) & (~dup)).any(dim=-1, keepdim=True)
-        masked = dots.masked_fill(full, inf).masked_fill(has_fresh & dup, 1e30)
+        masked = dots.masked_fill(full, inf).masked_fill(has_fresh & dup, inf)
         pack = masked.argmin(dim=-1)
         pos = pack * capacity + pack_cnt[ar, pack]
         out[ar, pos] = expert
@@ -303,13 +304,24 @@ def covariance_pack_layers(
 
     Allocates redundant replicas by ``mean + beta_std * std`` (D'Hondt) so
     bursty experts receive extra replicas, then packs replicas using
-    Ledoit-Wolf-shrunk per-sample load vectors to balance means while placing
-    co-activated experts on distinct nodes and ranks.
+    fixed-intensity shrunk per-sample load vectors to balance means while
+    placing co-activated experts on distinct nodes and ranks.
     """
 
-    x = samples.to(torch.float64)
+    x = samples.to("cpu", torch.float64)
     batch, num_samples, num_experts = x.shape
+    if num_physical < num_experts:
+        raise ValueError(
+            f"covariance_pack_layers needs num_physical ({num_physical}) >= "
+            f"num_experts ({num_experts})."
+        )
+    if ep_size < 1 or num_physical % ep_size != 0:
+        raise ValueError(
+            f"covariance_pack_layers needs ep_size >= 1 dividing num_physical "
+            f"({num_physical}), got {ep_size}."
+        )
     local = num_physical // ep_size
+    effective_nodes = num_nodes if num_nodes > 1 and ep_size % num_nodes == 0 else 1
     mu = x.mean(dim=1)
     sd = x.std(dim=1, unbiased=False)
     score = mu + beta_std * sd
@@ -318,19 +330,20 @@ def covariance_pack_layers(
 
     if (
         hierarchical
-        and num_nodes > 1
+        and effective_nodes > 1
         and num_groups is not None
         and num_groups > 1
-        and num_groups % num_nodes == 0
+        and num_groups % effective_nodes == 0
         and num_experts % num_groups == 0
+        and num_physical % effective_nodes == 0
     ):
         # Pack expert groups onto nodes first (preserving group-limited routing),
         # then replicate and covariance-pack within each node.
         group_size = num_experts // num_groups
-        groups_per_node = num_groups // num_nodes
-        per_node_experts = num_experts // num_nodes
-        per_node_physical = num_physical // num_nodes
-        ranks_per_node = ep_size // num_nodes
+        groups_per_node = num_groups // effective_nodes
+        per_node_experts = num_experts // effective_nodes
+        per_node_physical = num_physical // effective_nodes
+        ranks_per_node = ep_size // effective_nodes
         group_x = x.view(batch, num_samples, num_groups, group_size).sum(-1)
         group_mu = group_x.mean(dim=1)
         group_sd = group_x.std(dim=1, unbiased=False)
@@ -339,14 +352,15 @@ def covariance_pack_layers(
         group_slots = torch.argsort(-group_score, dim=-1, stable=True)
         group_rc = torch.ones((batch, num_groups), dtype=torch.int64)
         node_groups = _cov_pack_slots_batch(
-            group_shrunk, group_slots, group_rc, num_nodes, groups_per_node
+            group_shrunk, group_slots, group_rc, effective_nodes, groups_per_node
         )
         # Map each node's packed groups back to logical expert ids: [B, num_nodes, per_node_experts]
         offsets = torch.arange(group_size, dtype=torch.int64)
         node_experts = (
-            node_groups.view(batch, num_nodes, groups_per_node).unsqueeze(-1) * group_size + offsets
-        ).view(batch * num_nodes, per_node_experts)
-        flat_x = x.repeat_interleave(num_nodes, dim=0)
+            node_groups.view(batch, effective_nodes, groups_per_node).unsqueeze(-1) * group_size
+            + offsets
+        ).view(batch * effective_nodes, per_node_experts)
+        flat_x = x.repeat_interleave(effective_nodes, dim=0)
         node_x = torch.gather(flat_x, 2, node_experts.unsqueeze(1).expand(-1, num_samples, -1))
         node_mu = node_x.mean(dim=1)
         node_sd = node_x.std(dim=1, unbiased=False)
@@ -360,15 +374,15 @@ def covariance_pack_layers(
         return global_ids.view(batch, num_physical)
 
     slots, replicas = _allocate_and_sort_slots(score, num_physical)
-    if num_nodes <= 1:
+    if effective_nodes <= 1:
         return _cov_pack_slots_batch(shrunk, slots, replicas, ep_size, local)
 
-    per_node = num_physical // num_nodes
-    ranks_per_node = ep_size // num_nodes
-    node_packed = _cov_pack_slots_batch(shrunk, slots, replicas, num_nodes, per_node)
-    node_slots = node_packed.view(batch * num_nodes, per_node)
-    shrunk_n = shrunk.repeat_interleave(num_nodes, dim=0)
-    replicas_n = replicas.repeat_interleave(num_nodes, dim=0)
+    per_node = num_physical // effective_nodes
+    ranks_per_node = ep_size // effective_nodes
+    node_packed = _cov_pack_slots_batch(shrunk, slots, replicas, effective_nodes, per_node)
+    node_slots = node_packed.view(batch * effective_nodes, per_node)
+    shrunk_n = shrunk.repeat_interleave(effective_nodes, dim=0)
+    replicas_n = replicas.repeat_interleave(effective_nodes, dim=0)
     rank_packed = _cov_pack_slots_batch(shrunk_n, node_slots, replicas_n, ranks_per_node, local)
     return rank_packed.view(batch, num_physical)
 
@@ -463,7 +477,8 @@ def relabel_to_committed(
 
     num_physical = len(fresh)
     local = num_physical // ep_size
-    ranks_per_node = ep_size // num_nodes
+    effective_nodes = num_nodes if num_nodes > 1 and ep_size % num_nodes == 0 else 1
+    ranks_per_node = ep_size // effective_nodes
     groups_new = [fresh[r * local : (r + 1) * local] for r in range(ep_size)]
     groups_old = [committed[r * local : (r + 1) * local] for r in range(ep_size)]
 
@@ -477,9 +492,9 @@ def relabel_to_committed(
         [
             [
                 _overlap(node_slots(groups_new, a), node_slots(groups_old, b))
-                for b in range(num_nodes)
+                for b in range(effective_nodes)
             ]
-            for a in range(num_nodes)
+            for a in range(effective_nodes)
         ]
     )
     target = [0] * ep_size
@@ -621,8 +636,8 @@ class AdaptivePlacementPlanner(PlacementPlanner):
         self._history: Tensor | None = None
         self._recent: deque[Tensor] = deque()
         # Per-sample normalised load history for covariance/burst-aware packing:
-        # (sample_seq, window_id, normalised_counts[layers, logical]).
-        self._samples: deque[tuple[int, int, Tensor]] = deque()
+        # (sample_seq, window_id, normalised_counts[layers, logical], active_mask[layers]).
+        self._samples: deque[tuple[int, int, Tensor, Tensor]] = deque()
         self._sample_seq: int = 0
         self._window_id: int = 0
         self._cov_reset_seq: dict[int, int] = {}
@@ -642,6 +657,11 @@ class AdaptivePlacementPlanner(PlacementPlanner):
             if value < bound or (value == bound and not inclusive):
                 rule = ">=" if inclusive else ">"
                 raise ValueError(f"Adaptive placement needs {name} {rule} {bound}, got {value}.")
+        if values["cov_min_samples"] > 0 and values["cov_max_samples"] < values["cov_min_samples"]:
+            raise ValueError(
+                f"Adaptive placement needs cov_max_samples ({values['cov_max_samples']}) >= "
+                f"cov_min_samples ({values['cov_min_samples']})."
+            )
         base = self._base or os.environ.get("EVENMOE_ADAPTIVE_BASE", "auto")
         if base != "auto" and base not in EplbAlgorithm.__members__:
             raise ValueError(
@@ -845,13 +865,15 @@ class AdaptivePlacementPlanner(PlacementPlanner):
                     per_sample_min == 0.0 or float(mean_active_rows[s_idx]) >= per_sample_min
                 ):
                     row = raw_samples[s_idx]
+                    valid_mask = sample_layer_rows[s_idx] > 0.0
                     norm_row = row / row.sum(-1, keepdim=True).clamp_min(1.0)
-                    self._samples.append((self._sample_seq, cur_window_id, norm_row))
+                    self._samples.append((self._sample_seq, cur_window_id, norm_row, valid_mask))
                     self._sample_seq += 1
 
         # Covariance path: burst-aware replication and covariance packing for
         # layers whose mean load looks balanced yet per-step imbalance is high.
         cov_layers: set[int] = set()
+        cov_checked = False
         cooldown = tun.cov_cooldown_samples if self._cov_moves > 0 else 0
         check_gap = tun.cov_check_gap_samples if self._cov_moves > 0 else tun.cov_min_samples
         hierarchical_cov = algorithm in (
@@ -869,29 +891,46 @@ class AdaptivePlacementPlanner(PlacementPlanner):
             and (self._sample_seq - self._cov_last_move_seq) >= cooldown
             and (self._sample_seq - self._cov_last_check_seq) >= check_gap
         )
+
+        def cov_pack(xs: Tensor) -> Tensor:
+            return covariance_pack_layers(
+                xs,
+                topology.num_physical_experts,
+                ep_size,
+                num_nodes=topology.num_nodes,
+                num_groups=topology.num_groups,
+                hierarchical=hierarchical_cov,
+                beta_std=tun.cov_beta_std,
+                shrinkage=tun.cov_shrinkage,
+            )
+
         if can_cov:
-            self._cov_last_check_seq = self._sample_seq
-            seqs = [seq for seq, _, _ in self._samples]
-            wids = [wid for _, wid, _ in self._samples]
-            all_x = torch.stack([t for _, _, t in self._samples], dim=1)  # [L, S_all, E]
+            seqs = [seq for seq, _, _, _ in self._samples]
+            wids = [wid for _, wid, _, _ in self._samples]
+            all_x = torch.stack([t for _, _, t, _ in self._samples], dim=1)  # [L, S_all, E]
+            all_valid = torch.stack([m for _, _, _, m in self._samples], dim=1)  # [L, S_all]
             first_seq = seqs[0]
-            # Group eligible layers by their first valid sample index so each
-            # group is evaluated and packed in one batched tensor call.
-            groups_by_start: dict[int, list[int]] = {}
+            # Group eligible layers by their exact valid sample indices (skipping
+            # pre-reset samples and zero-load steps) for batched evaluation.
+            groups_by_idx: dict[tuple[int, ...], list[int]] = {}
             for layer in range(num_layers):
                 if not bool(enough[layer]) or layer in proposals:
                     continue
                 reset_seq = self._cov_reset_seq.get(layer, first_seq)
-                start_idx = 0
-                if reset_seq > first_seq:
-                    while start_idx < len(seqs) and seqs[start_idx] < reset_seq:
-                        start_idx += 1
-                if len(seqs) - start_idx >= tun.cov_min_samples:
-                    groups_by_start.setdefault(start_idx, []).append(layer)
+                valid_list = all_valid[layer].tolist()
+                idxs = tuple(
+                    i
+                    for i, (seq, ok) in enumerate(zip(seqs, valid_list))
+                    if seq >= reset_seq and ok
+                )
+                if len(idxs) >= tun.cov_min_samples and wids[idxs[-1]] == cur_window_id:
+                    groups_by_idx.setdefault(idxs, []).append(layer)
+            cov_checked = bool(groups_by_idx)
             min_cov_gain = max(tun.min_gain, tun.cov_min_gain)
-            for start_idx, grp in groups_by_start.items():
-                x_grp = all_x[grp, start_idx:, :]  # [B, S, E]
-                grp_wids = wids[start_idx:]
+            for idxs, grp in groups_by_idx.items():
+                idx_t = torch.tensor(idxs, dtype=torch.int64)
+                x_grp = all_x[grp][:, idx_t, :]  # [B, S, E]
+                grp_wids = [wids[i] for i in idxs]
                 # Split at a window boundary nearest the midpoint so a burst
                 # contained in one window can never appear in both CV folds.
                 num_s = len(grp_wids)
@@ -912,28 +951,12 @@ class AdaptivePlacementPlanner(PlacementPlanner):
                 x_cand = x_grp[over_idx]
                 x_a = x_cand[:, :mid, :]
                 x_b = x_cand[:, mid:, :]
-                pack_kw = dict(
-                    num_nodes=topology.num_nodes,
-                    num_groups=topology.num_groups,
-                    hierarchical=hierarchical_cov,
-                    beta_std=tun.cov_beta_std,
-                    shrinkage=tun.cov_shrinkage,
-                )
                 if x_a.shape[1] == x_b.shape[1]:
-                    both = covariance_pack_layers(
-                        torch.cat([x_a, x_b], dim=0),
-                        topology.num_physical_experts,
-                        ep_size,
-                        **pack_kw,
-                    )
+                    both = cov_pack(torch.cat([x_a, x_b], dim=0))
                     p_a, p_b = both[: len(cand_layers)], both[len(cand_layers) :]
                 else:
-                    p_a = covariance_pack_layers(
-                        x_a, topology.num_physical_experts, ep_size, **pack_kw
-                    )
-                    p_b = covariance_pack_layers(
-                        x_b, topology.num_physical_experts, ep_size, **pack_kw
-                    )
+                    p_a = cov_pack(x_a)
+                    p_b = cov_pack(x_b)
                 # Use per-window median cross-validation gain capped by the
                 # fold mean so a single-window burst cannot inflate CV gain.
                 comm_cand = committed[cand_layers]
@@ -992,9 +1015,7 @@ class AdaptivePlacementPlanner(PlacementPlanner):
                     and g >= tun.cov_rel_gain * max(b - 1.0, 1e-6)
                 ]
                 if keep:
-                    plans = covariance_pack_layers(
-                        x_cand[keep], topology.num_physical_experts, ep_size, **pack_kw
-                    )
+                    plans = cov_pack(x_cand[keep])
                     for j, i in enumerate(keep):
                         layer = cand_layers[i]
                         gains[layer], proposals[layer] = float(cv_gain[i]), plans[j]
@@ -1006,6 +1027,7 @@ class AdaptivePlacementPlanner(PlacementPlanner):
         chosen: dict[int, Tensor] = {}
         moved_by_layer: dict[int, int] = {}
         worth_rows = 0.0
+        cov_worth_rows = 0.0
         for layer, fresh in proposals.items():
             relabelled = torch.tensor(
                 relabel_to_committed(
@@ -1024,6 +1046,8 @@ class AdaptivePlacementPlanner(PlacementPlanner):
             if worth > 0:
                 chosen[layer], moved_by_layer[layer] = relabelled, moved_slots
                 worth_rows += worth
+                if layer in cov_layers:
+                    cov_worth_rows += worth
         if worth_rows <= tun.update_cost_rows:
             chosen, moved_by_layer = {}, {}
         replanned = sorted(chosen)
@@ -1039,6 +1063,11 @@ class AdaptivePlacementPlanner(PlacementPlanner):
         if cov_replanned:
             self._cov_moves += 1
             self._cov_last_move_seq = self._sample_seq
+            self._cov_last_check_seq = self._sample_seq
+        elif cov_checked and cov_worth_rows <= 0.0:
+            # Throttle idle covariance checks; positive-worth deferred layers
+            # stay eligible to accumulate or piggyback on the next update.
+            self._cov_last_check_seq = self._sample_seq
 
         out = committed.clone()
         for layer in replanned:
@@ -1047,13 +1076,21 @@ class AdaptivePlacementPlanner(PlacementPlanner):
         after = before.clone()
         if replanned:
             after[replanned] = rank_imbalance(out[replanned], window[replanned], ep_size)
+        win_samples = raw_samples.permute(1, 0, 2)  # [L, S_win, E]
+        sample_before = sample_rank_imbalance(committed, win_samples, ep_size)
+        sample_after = sample_before.clone()
+        if replanned:
+            sample_after[replanned] = sample_rank_imbalance(
+                out[replanned], win_samples[replanned], ep_size
+            )
 
         # Every rank logs every check; only a check that moves something is news.
         if replanned or logger.isEnabledFor(logging.DEBUG):
             (logger.info if replanned else logger.debug)(
-                "adaptive placement: %d/%d layers with enough rows, %d confirmed worth %.3g rows "
-                "of MoE work (one update costs %.3g); re-planned %d (%d fast, %d slow, %d cov: %s), "
-                "moved %d slots; max imbalance %.3f -> %.3f; %.1f ms",
+                "adaptive placement: %d/%d layers with enough rows, %d confirmed worth %.3g "
+                "rows of MoE work (one update costs %.3g); re-planned %d (%d fast, %d slow, "
+                "%d cov: %s), moved %d slots; max imbalance %.3f -> %.3f "
+                "(sample %.3f -> %.3f); %.1f ms",
                 int(enough.sum()),
                 num_layers,
                 len(proposals),
@@ -1067,6 +1104,8 @@ class AdaptivePlacementPlanner(PlacementPlanner):
                 moved,
                 float(before.max()),
                 float(after.max()),
+                float(sample_before.max()),
+                float(sample_after.max()),
                 1e3 * (time.perf_counter() - started),
             )
         l2p, count = maps_from_physical_to_logical(out, num_logical)
@@ -1110,5 +1149,7 @@ class AdaptivePlacementPlanner(PlacementPlanner):
                 "worth_rows": worth_rows,
                 "imbalance_before": before.tolist(),
                 "imbalance_after": after.tolist(),
+                "sample_imbalance_before": sample_before.tolist(),
+                "sample_imbalance_after": sample_after.tolist(),
             },
         )
