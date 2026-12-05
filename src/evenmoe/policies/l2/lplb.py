@@ -66,20 +66,30 @@ import logging
 import os
 from collections.abc import Hashable
 from dataclasses import dataclass, replace
+from typing import TYPE_CHECKING
 
 import torch
 from torch import Tensor
 
 from evenmoe.core.l2 import TokenRouter
-from evenmoe.core.policy import RouterBuildContext, RoutingPolicySpec
+from evenmoe.core.policy import (
+    A2A_DEEPEP,
+    A2A_MEGAMOE,
+    RouterBuildContext,
+    RoutingPolicySpec,
+)
 from evenmoe.core.types import (
     PlacementSnapshot,
     RoutingDecision,
     RoutingPhase,
     RoutingPolicyConfig,
     RoutingRequest,
+    RoutingStage,
 )
 from evenmoe.kernels.lplb import LPLBKernels
+
+if TYPE_CHECKING:
+    from evenmoe.kernels.p2p import PeerExchange
 
 logger = logging.getLogger(__name__)
 
@@ -229,20 +239,6 @@ def _build_layer_state(
     transition do not need to special-case the shape.
     """
 
-    log2phy_raw = snapshot.logical_to_physical_candidates
-    log_counts_raw = snapshot.logical_to_physical_count
-
-    if not isinstance(log2phy_raw, Tensor):
-        raise TypeError(
-            "LPLBL2Router requires PlacementSnapshot.logical_to_physical_candidates "
-            "to be a torch.Tensor."
-        )
-    if not isinstance(log_counts_raw, Tensor):
-        raise TypeError(
-            "LPLBL2Router requires PlacementSnapshot.logical_to_physical_count "
-            "to be a torch.Tensor."
-        )
-
     num_logical = snapshot.num_logical_experts
     num_phy = snapshot.num_physical_experts
     if num_phy % num_gpus != 0:
@@ -253,10 +249,40 @@ def _build_layer_state(
         )
     num_phy_per_gpu = num_phy // num_gpus
 
-    device = log2phy_raw.device
-    log2phy = log2phy_raw.to(torch.int64).contiguous()
-    log_counts = log_counts_raw.to(torch.int64)
-    max_copies = log2phy.shape[1]
+    # Build rank-independent candidates from physical_to_logical_map whenever
+    # available: SGLang's logical_to_all_physical_map collapses local replicas
+    # per rank when moe_a2a_backend != "none", which would break global LP.
+    p2l_raw = getattr(snapshot, "physical_to_logical_map", None)
+    log2phy_raw = snapshot.logical_to_physical_candidates
+    if isinstance(p2l_raw, Tensor):
+        device = p2l_raw.device
+        p2l_cpu = p2l_raw.detach().to("cpu", dtype=torch.int64).tolist()
+        buckets: list[list[int]] = [[] for _ in range(num_logical)]
+        for phy_id, log_id in enumerate(p2l_cpu):
+            if 0 <= log_id < num_logical:
+                buckets[log_id].append(phy_id)
+        max_copies = max(1, max(len(b) for b in buckets))
+        if isinstance(log2phy_raw, Tensor) and log2phy_raw.ndim == 2:
+            max_copies = max(max_copies, int(log2phy_raw.shape[1]))
+        log2phy_list = [b + [-1] * (max_copies - len(b)) for b in buckets]
+        log2phy = torch.tensor(log2phy_list, dtype=torch.int64, device=device)
+        log_counts = torch.tensor([len(b) for b in buckets], dtype=torch.int64, device=device)
+    else:
+        log_counts_raw = snapshot.logical_to_physical_count
+        if not isinstance(log2phy_raw, Tensor):
+            raise TypeError(
+                "LPLBL2Router requires PlacementSnapshot.logical_to_physical_candidates "
+                "to be a torch.Tensor."
+            )
+        if not isinstance(log_counts_raw, Tensor):
+            raise TypeError(
+                "LPLBL2Router requires PlacementSnapshot.logical_to_physical_count "
+                "to be a torch.Tensor."
+            )
+        device = log2phy_raw.device
+        log2phy = log2phy_raw.to(torch.int64).contiguous()
+        log_counts = log_counts_raw.to(torch.int64)
+        max_copies = log2phy.shape[1]
 
     # Reconstruct phy2log from log2phy + log_counts.
     # For every (logical i, slot j < log_counts[i]) pair, log2phy[i, j] is a
@@ -936,16 +962,242 @@ class LPLBL2Router(TokenRouter):
         )
 
 
+@dataclass
+class _FastLPLBLayerState:
+    num_logical: int
+    num_local_physical: int
+    num_rep: int
+    total_slots: int
+    single_phy: Tensor
+    fallback_phy: Tensor
+    rep_e: Tensor
+    rep_off: Tensor
+    rep_phy: Tensor
+    rep_gpu: Tensor
+
+
+class FastLPLBL2Router(TokenRouter):
+    """Single-CTA fused P2P LPLB router (exact WF-LP or tile-aligned LP)."""
+
+    phase = RoutingPhase.PHYSICAL_ROUTING
+
+    def __init__(
+        self,
+        *,
+        num_gpus: int,
+        source_rank: int,
+        tile_m: int = 1,
+        wf_sweeps: int = 24,
+        process_group: object | None = None,
+        a2a_backend: str | None = None,
+    ):
+        if num_gpus <= 0:
+            raise ValueError(f"num_gpus must be positive, got {num_gpus}.")
+        if source_rank < 0 or source_rank >= num_gpus:
+            raise ValueError(f"source_rank must be in [0, {num_gpus}), got {source_rank}.")
+        if tile_m < 1:
+            raise ValueError(f"tile_m must be >= 1, got {tile_m}.")
+        self.num_gpus = int(num_gpus)
+        self.source_rank = int(source_rank)
+        self.tile_m = int(tile_m)
+        self.wf_sweeps = int(wf_sweeps)
+        self._process_group = process_group
+        self.decode_graphs_only = a2a_backend == A2A_MEGAMOE
+        self._layer_state: dict[int, _FastLPLBLayerState] = {}
+        self._p2p_ready = False
+        self._peer_exchange: PeerExchange | None = None
+        self._status: Tensor | None = None
+        self._warmed = False
+
+    def _ensure_p2p(self, num_logical: int, device: torch.device) -> None:
+        if self._p2p_ready:
+            return
+        self._p2p_ready = True
+        if self.num_gpus <= 1 or self._process_group is None:
+            return
+        from evenmoe.kernels.fast_lplb import payload_width
+        from evenmoe.kernels.p2p import create_peer_exchange
+
+        width = payload_width(num_logical)
+        self._peer_exchange = create_peer_exchange(self._process_group, width=width)
+        self._status = torch.zeros(1, dtype=torch.int32, device=device)
+        logger.info(
+            "FastLPLB: initialized rank=%d/%d tile_m=%d wf_sweeps=%d decode_graphs_only=%s p2p=%s",
+            self.source_rank,
+            self.num_gpus,
+            self.tile_m,
+            self.wf_sweeps,
+            self.decode_graphs_only,
+            self._peer_exchange is not None,
+        )
+
+    def _build_fast_state(self, snapshot: PlacementSnapshot) -> _FastLPLBLayerState:
+        p2l_raw = getattr(snapshot, "physical_to_logical_map", None)
+        if not isinstance(p2l_raw, Tensor):
+            raise TypeError("FastLPLBL2Router requires PlacementSnapshot.physical_to_logical_map.")
+        device = p2l_raw.device
+        num_logical = int(snapshot.num_logical_experts)
+        num_phy = int(snapshot.num_physical_experts)
+        if num_phy % self.num_gpus != 0:
+            raise ValueError(
+                f"num_physical_experts ({num_phy}) must be divisible by num_gpus ({self.num_gpus})."
+            )
+        num_local = num_phy // self.num_gpus
+        p2l_cpu = p2l_raw.detach().to("cpu", dtype=torch.int64).tolist()
+
+        # Deduplicate replicas on the same GPU: activating two copies on the same GPU
+        # never reduces GPU load and only wastes a GEMM tile / weight read.
+        per_log_gpu_phy: list[dict[int, int]] = [{} for _ in range(num_logical)]
+        for phy_id, log_id in enumerate(p2l_cpu):
+            if 0 <= log_id < num_logical:
+                g = phy_id // num_local
+                if g not in per_log_gpu_phy[log_id]:
+                    per_log_gpu_phy[log_id][g] = phy_id
+
+        single_phy = [0] * num_logical
+        fallback_phy = [0] * num_logical
+        rep_e: list[int] = []
+        rep_off: list[int] = [0]
+        rep_phy: list[int] = []
+        rep_gpu: list[int] = []
+
+        for e in range(num_logical):
+            gmap = per_log_gpu_phy[e]
+            if not gmap:
+                single_phy[e] = 0
+                fallback_phy[e] = 0
+                continue
+            gpus_sorted = sorted(gmap.keys())
+            fallback_phy[e] = (
+                gmap[self.source_rank] if self.source_rank in gmap else gmap[gpus_sorted[0]]
+            )
+            if len(gpus_sorted) == 1:
+                single_phy[e] = gmap[gpus_sorted[0]]
+            else:
+                r_idx = len(rep_e)
+                single_phy[e] = -(r_idx + 1)
+                rep_e.append(e)
+                for g in gpus_sorted:
+                    rep_gpu.append(g)
+                    rep_phy.append(gmap[g])
+                rep_off.append(len(rep_phy))
+
+        t_rep_e = torch.tensor(rep_e if rep_e else [0], dtype=torch.int32, device=device)
+        t_rep_off = torch.tensor(rep_off, dtype=torch.int32, device=device)
+        t_rep_phy = torch.tensor(rep_phy if rep_phy else [0], dtype=torch.int32, device=device)
+        t_rep_gpu = torch.tensor(rep_gpu if rep_gpu else [0], dtype=torch.int32, device=device)
+        return _FastLPLBLayerState(
+            num_logical=num_logical,
+            num_local_physical=num_local,
+            num_rep=len(rep_e),
+            total_slots=len(rep_phy),
+            single_phy=torch.tensor(single_phy, dtype=torch.int32, device=device),
+            fallback_phy=torch.tensor(fallback_phy, dtype=torch.int32, device=device),
+            rep_e=t_rep_e,
+            rep_off=t_rep_off,
+            rep_phy=t_rep_phy,
+            rep_gpu=t_rep_gpu,
+        )
+
+    def prepare_layer(self, snapshot: PlacementSnapshot) -> None:
+        state = self._build_fast_state(snapshot)
+        self._layer_state[snapshot.layer_id] = state
+        self._ensure_p2p(state.num_logical, state.single_phy.device)
+        if not self._warmed and state.single_phy.is_cuda:
+            self._warmed = True
+            from evenmoe.kernels.fast_lplb import warmup
+
+            warmup(torch.int32)
+            warmup(torch.int64)
+
+    def route_tokens(
+        self,
+        request: RoutingRequest,
+        policy: RoutingPolicyConfig | None = None,
+    ) -> RoutingDecision:
+        if policy is None:
+            policy = RoutingPolicyConfig.from_value(request.policies[0])
+        if request.placement is None:
+            raise ValueError("FastLPLBL2Router requires RoutingRequest.placement.")
+        topk_ids = request.logical_topk_ids
+        if not isinstance(topk_ids, Tensor):
+            raise TypeError("FastLPLBL2Router requires torch.Tensor logical_topk_ids.")
+
+        state = self._layer_state.get(request.layer_id)
+        if state is None:
+            state = self._build_fast_state(request.placement)
+            self._layer_state[request.layer_id] = state
+
+        skip_exchange = False
+        if self.decode_graphs_only:
+            skip_exchange = not (
+                request.stage is RoutingStage.DECODE
+                and torch.cuda.is_current_stream_capturing()
+            )
+        if not policy.should_run_for_stage(request.stage) and self._peer_exchange is None:
+            skip_exchange = True
+
+        from evenmoe.kernels.fast_lplb import fast_lplb_route
+
+        routed = fast_lplb_route(
+            topk_ids,
+            single_phy=state.single_phy,
+            fallback_phy=state.fallback_phy,
+            rep_e=state.rep_e,
+            rep_off=state.rep_off,
+            rep_phy=state.rep_phy,
+            rep_gpu=state.rep_gpu,
+            num_logical=state.num_logical,
+            num_local_physical=state.num_local_physical,
+            num_rep=state.num_rep,
+            total_slots=state.total_slots,
+            num_ranks=self.num_gpus,
+            rank=self.source_rank,
+            tile_m=self.tile_m,
+            wf_sweeps=self.wf_sweeps,
+            token_count=request.token_count,
+            exchange=self._peer_exchange,
+            status=self._status,
+            skip_exchange=skip_exchange,
+        )
+        return RoutingDecision(
+            routed_physical_topk_ids=routed,
+            topk_weights=request.topk_weights,
+            metadata={"policy": policy.name},
+        )
+
+
 def _configure(config: RoutingPolicyConfig) -> RoutingPolicySpec:
     # TODO: Replace LPLB_USE_LOCAL_COUNT with an explicit RoutingPolicyConfig
     # option read from ``config``.
     del config
+    if os.environ.get("EVENMOE_LPLB_FAST", "0") == "1":
+        return replace(
+            ROUTING_POLICY,
+            configure=None,
+            logical_count=None,
+            exchanges_counts=True,
+            supported_a2a_backends=(A2A_DEEPEP, A2A_MEGAMOE),
+            graph_stability="stable",
+        )
     if os.environ.get("LPLB_USE_LOCAL_COUNT", "0") == "1":
         return replace(ROUTING_POLICY, logical_count="local")
     return ROUTING_POLICY
 
 
-def _build_router(context: RouterBuildContext) -> LPLBL2Router:
+def _build_router(context: RouterBuildContext) -> TokenRouter:
+    if os.environ.get("EVENMOE_LPLB_FAST", "0") == "1":
+        collectives = context.options.get("ep_collectives")
+        tile_m = int(os.environ.get("EVENMOE_LPLB_TILE", "1"))
+        wf_sweeps = int(os.environ.get("EVENMOE_LPLB_SWEEPS", "12"))
+        return FastLPLBL2Router(
+            num_gpus=context.ep_size,
+            source_rank=context.source_rank,
+            tile_m=tile_m,
+            wf_sweeps=wf_sweeps,
+            process_group=getattr(collectives, "device_group", None),
+            a2a_backend=context.a2a_backend,
+        )
     kernels = context.options.get("lplb_kernels")
     if kernels is None:
         from evenmoe.kernels.lplb import CUDALPLBKernels

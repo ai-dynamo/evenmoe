@@ -840,3 +840,157 @@ class TestTheDrawIsPartOfTheDecision:
         for token in range(tokens):
             expected = ((token * KNUTH_MULTIPLIER) & 0xFFFFFFFF) / 4294967296.0
             assert abs(float(draw[token * topk]) - expected) < 1e-6
+
+
+@pytest.mark.unit
+class TestFastLPLBL2Router:
+    def test_build_layer_state_recovers_global_replicas_from_p2l_when_collapsed(self):
+        # Simulate SGLang rank-collapsed logical_to_physical_candidates while
+        # physical_to_logical_map holds the full global placement.
+        collapsed = PlacementSnapshot(
+            layer_id=0,
+            num_logical_experts=4,
+            num_physical_experts=6,
+            ep_size=2,
+            num_local_physical_experts=3,
+            physical_to_logical_map=torch.tensor([0, 1, 2, 0, 2, 3]),
+            logical_to_physical_candidates=torch.tensor(
+                [[0, -1], [1, -1], [2, -1], [5, -1]], dtype=torch.int64
+            ),
+            logical_to_physical_count=torch.tensor([1, 1, 1, 1], dtype=torch.int64),
+        )
+        state = _build_layer_state(collapsed, num_gpus=2, big_m_penalty=1000.0)
+        assert state.has_redundancy is True
+        assert state.log_replicated.tolist() == [0, 2]
+        assert state.phy_replicated.tolist() == [0, 2, 3, 4]
+
+    def test_fast_state_deduplicates_same_gpu_replicas_and_prefers_local_fallback(self):
+        from evenmoe.policies.l2.lplb import FastLPLBL2Router
+
+        # Logical 0 has two copies on GPU 0 (phy 0, 1) and one on GPU 1 (phy 3).
+        # Logical 1 has two copies on GPU 0 only (phy 2, 4 -> Wait: num_local=3, so GPU 0={0,1,2}, GPU 1={3,4,5}).
+        # Logical 0: phy 0 (GPU 0), phy 1 (GPU 0), phy 3 (GPU 1) -> deduped to GPU 0 (phy 0) & GPU 1 (phy 3)
+        # Logical 1: phy 2 (GPU 0) -> single
+        # Logical 2: phy 4 (GPU 1), phy 5 (GPU 1) -> deduped to single GPU 1 (phy 4)
+        snap = PlacementSnapshot(
+            layer_id=0,
+            num_logical_experts=3,
+            num_physical_experts=6,
+            ep_size=2,
+            num_local_physical_experts=3,
+            physical_to_logical_map=torch.tensor([0, 0, 1, 0, 2, 2]),
+            logical_to_physical_candidates=torch.tensor(
+                [[0, 1, 3], [2, -1, -1], [4, 5, -1]], dtype=torch.int64
+            ),
+            logical_to_physical_count=torch.tensor([3, 1, 2], dtype=torch.int64),
+        )
+        router_r1 = FastLPLBL2Router(num_gpus=2, source_rank=1, tile_m=64)
+        state = router_r1._build_fast_state(snap)
+
+        assert state.num_rep == 1
+        assert state.total_slots == 2
+        assert state.rep_e.tolist() == [0]
+        assert state.rep_off.tolist() == [0, 2]
+        assert state.rep_gpu.tolist() == [0, 1]
+        assert state.rep_phy.tolist() == [0, 3]
+        # Logical 0 is replicated (-1), logical 1 -> phy 2, logical 2 -> phy 4 (same-GPU deduped)
+        assert state.single_phy.tolist() == [-1, 2, 4]
+        # Rank 1 prefers its local replica (phy 3) for logical 0.
+        assert state.fallback_phy.tolist() == [3, 2, 4]
+
+    def test_fast_router_validation_and_protocol(self):
+        from evenmoe.policies.l2.lplb import FastLPLBL2Router
+
+        router = FastLPLBL2Router(num_gpus=2, source_rank=0, tile_m=64)
+        assert isinstance(router, TokenRouter)
+
+        with pytest.raises(ValueError, match="num_gpus"):
+            FastLPLBL2Router(num_gpus=0, source_rank=0)
+        with pytest.raises(ValueError, match="source_rank"):
+            FastLPLBL2Router(num_gpus=2, source_rank=2)
+        with pytest.raises(ValueError, match="tile_m"):
+            FastLPLBL2Router(num_gpus=2, source_rank=0, tile_m=0)
+
+    def test_payload_width_packs_two_experts_per_word_int4_aligned(self):
+        from evenmoe.kernels.fast_lplb import payload_width
+
+        assert payload_width(256) == 128
+        assert payload_width(257) == 132
+        assert payload_width(8) == 4
+
+    def test_configure_and_build_router_fast_mode(self, monkeypatch):
+        from evenmoe.core.policy import A2A_DEEPEP, A2A_MEGAMOE, RouterBuildContext
+        from evenmoe.policies.l2.lplb import (
+            ROUTING_POLICY,
+            FastLPLBL2Router,
+            _build_router,
+        )
+
+        monkeypatch.setenv("EVENMOE_LPLB_FAST", "1")
+        monkeypatch.setenv("EVENMOE_LPLB_TILE", "128")
+        monkeypatch.setenv("EVENMOE_LPLB_SWEEPS", "2")
+
+        spec = ROUTING_POLICY.resolve(RoutingPolicyConfig(name="lplb"))
+        assert spec.exchanges_counts is True
+        assert spec.logical_count is None
+        assert spec.graph_stability == "stable"
+        assert spec.supported_a2a_backends == (A2A_DEEPEP, A2A_MEGAMOE)
+
+        router = _build_router(
+            RouterBuildContext(
+                ep_size=8,
+                source_rank=3,
+                experts_per_rank=36,
+                options={},
+                a2a_backend=A2A_MEGAMOE,
+            )
+        )
+        assert isinstance(router, FastLPLBL2Router)
+        assert router.num_gpus == 8
+        assert router.source_rank == 3
+        assert router.tile_m == 128
+        assert router.wf_sweeps == 2
+        assert router.decode_graphs_only is True
+
+    def test_route_tokens_invokes_kernel_and_respects_stage_skip(self, monkeypatch):
+        from evenmoe.policies.l2 import lplb as lplb_mod
+        from evenmoe.policies.l2.lplb import FastLPLBL2Router
+
+        recorded: list[dict] = []
+
+        def fake_fast_lplb_route(logical_ids, **kwargs):
+            recorded.append({"shape": tuple(logical_ids.shape), **kwargs})
+            return logical_ids.clone()
+
+        import evenmoe.kernels.fast_lplb as fast_lplb_mod
+
+        monkeypatch.setattr(fast_lplb_mod, "fast_lplb_route", fake_fast_lplb_route)
+        del lplb_mod
+
+        router = FastLPLBL2Router(num_gpus=2, source_rank=0, tile_m=64, wf_sweeps=1)
+        snap = _toy_snapshot()
+        router.prepare_layer(snap)
+        topk = torch.tensor([[0, 1], [2, 3]], dtype=torch.int32)
+
+        req_enabled = _toy_request(
+            snapshot=snap,
+            topk_ids=topk,
+            stage=RoutingStage.DECODE,
+            enabled_stages=frozenset({RoutingStage.DECODE}),
+        )
+        decision = router.route_tokens(req_enabled)
+        assert torch.equal(decision.routed_physical_topk_ids, topk)
+        assert len(recorded) == 1
+        assert recorded[0]["tile_m"] == 64
+        assert recorded[0]["wf_sweeps"] == 1
+        assert recorded[0]["skip_exchange"] is False
+
+        req_disabled = _toy_request(
+            snapshot=snap,
+            topk_ids=topk,
+            stage=RoutingStage.PREFILL,
+            enabled_stages=frozenset({RoutingStage.DECODE}),
+        )
+        router.route_tokens(req_disabled)
+        assert recorded[1]["skip_exchange"] is True
+
