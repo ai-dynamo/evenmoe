@@ -41,6 +41,7 @@ Support below refers to EvenMoE's `main`-branch adapters; serving requires the c
 | Level | Algorithm | SGLang | vLLM |
 |:---|:---|:---:|:---:|
 | **L1 · Expert placement** | EPLB | ✅ | ✅ |
+| | Adaptive EPLB (re-plans only drifted layers) | ✅² | ❌ |
 | | UltraEP | ✅ | ✅ |
 | **L2 · Token routing** | Static (deterministic replica rule) | ✅ | ✅ |
 | | LPLB | ✅ | ✅ |
@@ -71,6 +72,8 @@ Prefill change versus EPLB, 8 × H20, SGLang TP8/EP8 + DeepEP, three rounds (sam
 Waterfill slows decode in every combination (GLM-5.3 TPOT +5% to +12% over EPLB at concurrency 8 and 64), so enable it on prefill instances only.
 
 ¹ METRO acts on decode steps and needs the vLLM integration's METRO decode-routing fixes. In vLLM it helps only at small decode batches: on DeepSeek-V3 EP8 (H20) with 64 redundant experts it lowered TPOT by 4.4% at 1 request per rank and raised it from 16 requests per rank. These measurements predate bounded repair. See [vLLM](#vllm).
+
+² Adaptive starts from the recorded placement and, at every periodic rebalance, re-plans a layer only when its recent traffic no longer fits it. It needs the committed placement from the framework, which the vLLM adapter does not pass yet. See [SGLang](#sglang).
 
 ## Performance
 
@@ -170,11 +173,20 @@ Keep the launch flags and change the two selectors to switch algorithms:
 | EPLB + LPLB | `auto` | `lplb` |
 | EPLB + Waterfill | `auto` | `waterfill` |
 | EPLB + LPLB + Waterfill | `auto` | `lplb+waterfill` |
+| Adaptive EPLB + dynamic + Waterfill | `adaptive` | `dynamic+waterfill` |
 | UltraEP | `auto` | `ultraep` |
 | UltraEP + Waterfill | `auto` | `ultraep+waterfill` |
 | METRO on a fixed placement (drop `--enable-eplb`) | *(omit)* | `metro` |
 
 LPLB requires redundant replicas (`--ep-num-redundant-experts > 0`) and a recorded placement passed via `--init-expert-location` (produced once with `--enable-eplb`). [METRO](https://arxiv.org/abs/2512.09277) assigns each decode step's active replicated experts to ranks so every rank reads as few distinct expert weights as possible, and routes prefill and mixed steps with the static replica rule. It has been validated only on a fixed placement: keep `--ep-num-redundant-experts` and `--init-expert-location`, drop `--enable-eplb`, select `metro`, and retain DeepEP. On up to 32 EP ranks, METRO follows the greedy with at most 32 repair moves that shift experts off the busiest rank; a move never raises the busiest rank's count. Waterfill requires a shared-expert model. To run Waterfill without periodic EPLB, drop `--enable-eplb`/`--eplb-algorithm`, select `waterfill`, and retain DeepEP.
+
+`--eplb-algorithm adaptive` keeps `--init-expert-location` and `--enable-eplb`. Every `--eplb-rebalance-num-iterations` forward passes (set `--expert-distribution-recorder-buffer-size` to the same value; 8 in our runs), it checks each layer's traffic under the committed placement and re-plans a layer only when a fresh EPLB plan holds up on traffic it was not fitted on:
+
+- **Lasting abrupt drift** (a domain switch): the layer's rank imbalance exceeds `EVENMOE_ADAPTIVE_DRIFT_THRESHOLD` (default 1.10) in this window and the previous one, and a plan fitted on the previous window beats the committed placement on this one by at least `EVENMOE_ADAPTIVE_FAST_GAIN` (0.05). The layer is re-planned from this window. A burst that fills a single window moves nothing.
+- **Gradual drift**: the layer's imbalance over all its traffic so far exceeds `EVENMOE_ADAPTIVE_THRESHOLD` (1.05), and a plan fitted on the windows before the last `EVENMOE_ADAPTIVE_RECENT_CHECKS` (4) beats the committed placement on those last windows by at least `EVENMOE_ADAPTIVE_MIN_GAIN` (0.03). Older windows decay with a half-life of `EVENMOE_ADAPTIVE_HALF_LIFE_CHECKS` (8) checks.
+- **Co-activation and burst variance**: even when long-run rank means are balanced, experts that co-activate on the same forward passes or burst above their mean create per-step imbalance. Once more than `EVENMOE_ADAPTIVE_RECENT_CHECKS` windows and at least `EVENMOE_ADAPTIVE_COV_MIN_SAMPLES` (14; set 0 to disable) individual samples are buffered (up to `EVENMOE_ADAPTIVE_COV_MAX_SAMPLES`, 128), remaining layers whose per-sample imbalance exceeds `EVENMOE_ADAPTIVE_THRESHOLD` are tested by window-aligned 2-fold cross-validation using burst-aware replication (`mean + EVENMOE_ADAPTIVE_COV_BETA_STD * std`, default 1.0) and fixed-intensity shrinkage covariance packing (`EVENMOE_ADAPTIVE_COV_SHRINKAGE`, 12.0) across nodes and ranks, requiring per-window median held-out gain of at least `max(EVENMOE_ADAPTIVE_MIN_GAIN, EVENMOE_ADAPTIVE_COV_MIN_GAIN)` (0.03) and `EVENMOE_ADAPTIVE_COV_REL_GAIN` (0.18) of excess imbalance (throttled after a move by `EVENMOE_ADAPTIVE_COV_COOLDOWN_SAMPLES` and `EVENMOE_ADAPTIVE_COV_CHECK_GAP_SAMPLES`, both 32).
+
+A confirmed layer moves only if what it saves pays for the move. A re-plan saves its imbalance gain times the window's routed rows per rank, for each of the next `EVENMOE_ADAPTIVE_HORIZON_CHECKS` (2) checks. Each moved slot costs `EVENMOE_ADAPTIVE_SLOT_COST_ROWS` (100) rows. The layers worth moving are updated together, and only when together they save more than `EVENMOE_ADAPTIVE_UPDATE_COST_ROWS` (3.6e5 rows), the fixed cost of one weight update. Costs are in routed rows on one rank. The defaults correspond to about 70 ms per update and 0.2 µs of MoE time per row (H20, prefill); scale both costs with your hardware and expert size. A window with fewer than `EVENMOE_ADAPTIVE_MIN_ROWS_PER_SLOT` (200) rows per physical slot moves nothing. Re-planned layers keep as many experts on their current GPUs and slots as possible. Layers whose traffic still fits never move.
 
 ### vLLM
 

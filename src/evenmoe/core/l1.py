@@ -14,7 +14,7 @@ _L1_DATA_VIEWS = ("global", "per_source_rank")
 class PlacementPlanner(Protocol):
     """Framework-neutral L1 candidate-placement policy.
 
-    Two optional extensions let the framework ask the planner instead of
+    Three optional extensions let the framework ask the planner instead of
     special-casing it.
 
     The class attribute ``logical_count`` names the data view of
@@ -33,6 +33,13 @@ class PlacementPlanner(Protocol):
     PlacementPlan`` returns the planner's own placement before any statistics
     exist; :meth:`MoELoadBalancer.plan_initial_placement` calls it. Without it
     the framework keeps its default initial placement.
+
+    The class attribute ``uses_committed_placement = True`` (default False)
+    says ``plan()`` reads ``request.current``, the placement the framework has
+    committed. Frameworks ask through
+    :meth:`MoELoadBalancer.placement_uses_committed` and pass it only then.
+    ``adaptive`` declares it: it keeps every layer whose traffic still fits
+    the committed placement.
     """
 
     def plan(self, request: PlacementRequest) -> PlacementPlan: ...
