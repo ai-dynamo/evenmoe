@@ -180,7 +180,7 @@ def test_schedule_layer_matrix_default_vs_fixed_batch():
 def test_validation_errors():
     with pytest.raises(ValueError, match="world_size"):
         EasyBalanceScheduler(world_size=0)
-    with pytest.raises(ValueError, match="world_size"):
+    with pytest.raises(TypeError, match="world_size"):
         EasyBalanceScheduler(world_size=True)  # type: ignore[arg-type]
 
     sched = EasyBalanceScheduler(world_size=2)
@@ -194,13 +194,13 @@ def test_validation_errors():
         sched.schedule([(0, 0, (10, 20)), (0, 0, (20, 10))])
     with pytest.raises(ValueError, match="Duplicate"):
         sched.schedule([(0, 0, (0, 0)), (0, 0, (0, 0))])
-    with pytest.raises(ValueError, match="integer"):
+    with pytest.raises(TypeError, match="integer"):
         sched.schedule([(0, 0, (3.7, 1))])  # type: ignore[list-item]
-    with pytest.raises(ValueError, match="integer"):
+    with pytest.raises(TypeError, match="integer"):
         sched.schedule([(0, 0, (True, 1))])  # type: ignore[list-item]
     with pytest.raises(ValueError, match="integer dtype"):
         sched.schedule([(0, 0, torch.tensor([3.7, 1.0], dtype=torch.float32))])
     with pytest.raises(ValueError, match="integer dtype"):
         sched.schedule_layer_matrix(torch.tensor([[1.5, 2.5]], dtype=torch.float32))
-    with pytest.raises(ValueError, match="integer"):
+    with pytest.raises(TypeError, match="integer"):
         sched.schedule([(0.5, 0, (1, 2))])  # type: ignore[list-item]

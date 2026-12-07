@@ -70,7 +70,7 @@ def compute_imbalance_ratio(rank_loads: Sequence[int]) -> float:
 
 def _coerce_int(value: object, name: str) -> int:
     if isinstance(value, bool) or not isinstance(value, numbers.Integral):
-        raise ValueError(f"{name} must be an integer, got {type(value).__name__} ({value!r}).")
+        raise TypeError(f"{name} must be an integer, got {type(value).__name__} ({value!r}).")
     return int(value)
 
 
