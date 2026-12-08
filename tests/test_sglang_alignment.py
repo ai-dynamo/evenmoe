@@ -78,6 +78,90 @@ def test_static_map_matches_sglang(num_logical, num_redundant, ep_size, nnodes):
         )
 
 
+def multi_layer_placement(num_layers, num_logical, num_redundant, max_copies=4):
+    """A different redundant set per layer, the way EPLB leaves a model."""
+    num_phy = num_logical + num_redundant
+    gen = torch.Generator().manual_seed(7)
+    cand = torch.full((num_layers, num_logical, max_copies), -1, dtype=torch.int64)
+    counts = torch.ones(num_layers, num_logical, dtype=torch.int64)
+    for layer in range(num_layers):
+        cand[layer, :, 0] = torch.arange(num_logical, dtype=torch.int64)
+        hot = torch.randperm(num_logical, generator=gen)[:num_redundant]
+        cand[layer, hot, 1] = torch.arange(num_logical, num_phy, dtype=torch.int64)
+        counts[layer, hot] = 2
+    return cand, counts, num_phy
+
+
+@pytest.mark.parametrize("num_logical,num_redundant,ep_size,nnodes", SHAPES)
+def test_static_map_matches_sglang_on_every_layer(num_logical, num_redundant, ep_size, nnodes):
+    """SGLang draws the even share for all layers from one generator.
+
+    A per-layer call restarts the generator, so only the first layer can match;
+    passing the whole model has to match on every layer.
+    """
+    num_layers = 3
+    cand, counts, num_phy = multi_layer_placement(num_layers, num_logical, num_redundant)
+    args = types.SimpleNamespace(ep_size=ep_size, nnodes=nnodes)
+
+    for rank in range(ep_size):
+        theirs = ref.compute_logical_to_rank_dispatch_physical_map(
+            args, cand.clone(), ep_size=ep_size,
+            num_physical_experts=num_phy, ep_rank=rank,
+        ).to(torch.int64)
+        ours = nearest_replica_table(
+            cand, counts, ep_rank=rank,
+            num_local_physical_experts=num_phy // ep_size,
+            num_gpus_per_node=ep_size // nnodes,
+        )
+        assert ours.shape == (num_layers, num_logical)
+        assert torch.equal(theirs, ours), (
+            f"rank {rank}: {int((theirs != ours).sum())}/{theirs.numel()} entries differ"
+        )
+        first = nearest_replica_table(
+            cand[0], counts[0], ep_rank=rank,
+            num_local_physical_experts=num_phy // ep_size,
+            num_gpus_per_node=ep_size // nnodes,
+        )
+        assert torch.equal(first, ours[0])
+
+
+@pytest.mark.parametrize("num_logical,num_redundant,ep_size,nnodes", SHAPES)
+def test_static_map_needs_the_dense_prefix(num_logical, num_redundant, ep_size, nnodes):
+    """SGLang's metadata covers every hidden layer, dense layers included.
+
+    vLLM's EPLB tables hold only the MoE layers, but the dense rows draw from
+    SGLang's shared generator too, so the MoE layers match only when the stack
+    passed in starts with the dense rows.
+    """
+    num_dense, num_layers = 2, 5
+    cand, counts, num_phy = multi_layer_placement(num_layers, num_logical, num_redundant)
+    args = types.SimpleNamespace(ep_size=ep_size, nnodes=nnodes)
+    kwargs = {
+        "num_local_physical_experts": num_phy // ep_size,
+        "num_gpus_per_node": ep_size // nnodes,
+    }
+
+    moe_only_differs = False
+    for rank in range(ep_size):
+        theirs = ref.compute_logical_to_rank_dispatch_physical_map(
+            args, cand.clone(), ep_size=ep_size,
+            num_physical_experts=num_phy, ep_rank=rank,
+        ).to(torch.int64)
+        ours = nearest_replica_table(cand, counts, ep_rank=rank, **kwargs)
+        assert torch.equal(theirs[num_dense:], ours[num_dense:]), (
+            f"rank {rank}: MoE layers differ with the dense prefix passed in"
+        )
+        moe_only = nearest_replica_table(cand[num_dense:], counts[num_dense:], ep_rank=rank, **kwargs)
+        moe_only_differs |= not torch.equal(theirs[num_dense:], moe_only)
+    assert moe_only_differs, "dropping the dense rows should change the MoE layers' even share"
+
+
+def test_static_map_rejects_mismatched_ranks():
+    cand, counts, num_phy = multi_layer_placement(2, 16, 4)
+    with pytest.raises(ValueError, match="expects candidates"):
+        nearest_replica_table(cand, counts[0], ep_rank=0, num_local_physical_experts=num_phy // 4)
+
+
 @pytest.mark.parametrize("num_logical,num_redundant,ep_size,nnodes", SHAPES)
 def test_static_routing_matches_sglang(num_logical, num_redundant, ep_size, nnodes):
     """And routing through that map has to agree token for token."""

@@ -153,6 +153,20 @@ def nearest_replica_table(
     and the caller's own rank can fall outside the table. ``num_gpus_per_node``
     defaults to the whole EP group, i.e. a single node, where tier 3 never
     narrows anything and every rank without a local copy joins the even share.
+
+    SGLang builds the map for every layer at once from one ``random.Random``,
+    so a layer's even share depends on the draws of the layers before it. Pass
+    the whole model (``candidates`` ``[num_layers, num_logical, max_replicas]``,
+    ``counts`` ``[num_layers, num_logical]``) to get its map for every layer;
+    the result is then ``[num_layers, num_logical]``. A 2-D call is one layer
+    with a fresh generator, which matches SGLang only for the first layer.
+
+    The stack has to cover the same layers as SGLang's expert location
+    metadata, which spans all ``num_hidden_layers``, dense layers included.
+    vLLM's EPLB tables hold only the MoE layers, so on a model that starts with
+    dense layers, prepend their rows as SGLang's metadata holds them: the dense
+    rows draw from the shared generator too, and without them every MoE layer
+    after them differs. Take the MoE layers from the result's trailing rows.
     """
     import random
 
@@ -160,13 +174,53 @@ def nearest_replica_table(
 
     cand = candidates.to(torch.int64).cpu()
     cnt = counts.to(torch.int64).cpu()
-    num_logical = int(cand.shape[0])
+    if cand.dim() not in (2, 3) or cnt.dim() != cand.dim() - 1:
+        raise ValueError(
+            "nearest_replica_table expects candidates [num_logical, max_replicas] with "
+            "counts [num_logical], or candidates [num_layers, num_logical, max_replicas] "
+            f"with counts [num_layers, num_logical]; got {tuple(cand.shape)} and "
+            f"{tuple(cnt.shape)}."
+        )
     per_gpu = max(1, int(num_local_physical_experts))
     ep_size = int(ep_size) if ep_size else _ep_size_from(cand, per_gpu)
     gpus_per_node = int(num_gpus_per_node) if num_gpus_per_node else ep_size
-    per_node = per_gpu * gpus_per_node
 
+    # One generator for the whole model, consumed layer by layer, as SGLang
+    # does: restarting it per layer gives every layer after the first a
+    # different map from SGLang's.
     rng = random.Random(seed)
+    layers = cand.unsqueeze(0) if cand.dim() == 2 else cand
+    layer_counts = cnt.unsqueeze(0) if cnt.dim() == 1 else cnt
+    table = [
+        _rank_dispatch_layer(
+            layer_cand,
+            layer_cnt,
+            rng,
+            ep_rank=ep_rank,
+            ep_size=ep_size,
+            per_gpu=per_gpu,
+            gpus_per_node=gpus_per_node,
+        )
+        for layer_cand, layer_cnt in zip(layers, layer_counts)
+    ]
+    out = torch.tensor(table, dtype=torch.int64, device=candidates.device)
+    return out[0] if cand.dim() == 2 else out
+
+
+def _rank_dispatch_layer(
+    cand,
+    cnt,
+    rng,
+    *,
+    ep_rank: int,
+    ep_size: int,
+    per_gpu: int,
+    gpus_per_node: int,
+) -> list[int]:
+    """One layer of :func:`nearest_replica_table`, drawing from ``rng``."""
+
+    num_logical = int(cand.shape[0])
+    per_node = per_gpu * gpus_per_node
     out = [-1] * num_logical
 
     for logical in range(num_logical):
@@ -205,7 +259,7 @@ def nearest_replica_table(
 
         out[logical] = chosen[ep_rank]
 
-    return torch.tensor(out, dtype=torch.int64, device=candidates.device)
+    return out
 
 
 def _ep_size_from(cand, per_gpu) -> int:
