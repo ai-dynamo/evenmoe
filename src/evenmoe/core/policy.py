@@ -149,7 +149,8 @@ class RoutingPolicySpec:
     EP group, the logical experts and the redundant experts must all split
     evenly across ranks. It is checked against
     :attr:`ExpertDeploymentConfig.ep_size`, so a framework that leaves that
-    unset skips it.
+    unset skips it. So is ``max_ep_size``, the largest EP group the policy
+    supports.
 
     ``fallback`` is the declaration to run instead when this one cannot: an
     ``incompatible_with`` policy is selected, or (for ``rank_load="global"``)
@@ -174,6 +175,7 @@ class RoutingPolicySpec:
     configure: Callable[[RoutingPolicyConfig], RoutingPolicySpec] | None = None
     build_router: Callable[[RouterBuildContext], TokenRouter] | None = None
     requires_rank_local_redundancy: bool = False
+    max_ep_size: int | None = None
     fallback: RoutingPolicySpec | None = None
 
     def __post_init__(self) -> None:
@@ -207,6 +209,8 @@ class RoutingPolicySpec:
     def is_applicable(self, deployment: ExpertDeploymentConfig) -> str | None:
         """Why this policy cannot act on a deployment, or None if it can."""
 
+        if self.max_ep_size is not None and deployment.ep_size is not None and deployment.ep_size > self.max_ep_size:
+            return f"{self.name} supports at most {self.max_ep_size} EP ranks, got {deployment.ep_size}"
         if self.requires_redundancy and deployment.num_redundant_experts == 0:
             return f"{self.name} requires redundant experts, but this deployment has none"
         if self.requires_placement_metadata and not deployment.carries_placement_metadata:

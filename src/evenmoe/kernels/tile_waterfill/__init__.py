@@ -81,13 +81,16 @@ def count_and_exchange(
     """K1: ``(gathered [R, W], status [1])`` with a P2P exchange, else ``(this rank's row [W], None)``.
 
     ``physical_ids`` is the ``[num_tokens, top_k]`` routed TopK; ``token_count``
-    (rows that are not padding) is a device tensor, an int, or None (all).
+    (rows that are not padding) is a device tensor, an int, or None or an empty
+    tensor (all).
     ``keep_local`` marks a rank whose stage does not use the plan: if any rank
     with rows sets it, K2 keeps every rank's rows local for this call.
     """
 
     device = physical_ids.device
     ids = physical_ids.contiguous() if physical_ids.numel() else torch.empty_like(physical_ids, memory_format=torch.contiguous_format)
+    if isinstance(token_count, Tensor) and token_count.numel() == 0:
+        token_count = None  # as the host mirror: no count means every row
     if isinstance(token_count, Tensor):
         nv_tensor, nv_value = token_count.reshape(-1)[:1].to(device=device, dtype=torch.int32), 0
     else:

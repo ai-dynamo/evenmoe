@@ -34,6 +34,9 @@ class RoutingCollectives(Protocol):
     :meth:`MoELoadBalancer.aggregate_logical_count` then gathers per-source-rank
     counts directly instead of all-reducing a zero-padded payload ``world_size``
     times as large.
+
+    A transport may also expose ``device_group``, the EP ``torch.distributed``
+    process group; Waterfill's tile mode sets up its NVLink P2P exchange on it.
     """
 
     @property

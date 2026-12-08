@@ -21,10 +21,10 @@ overflowing value fails only that call.
 
 from __future__ import annotations
 
+import hashlib
 import logging
 import socket
 import warnings
-import zlib
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -58,7 +58,7 @@ def _host_key() -> int:
             key += "/" + handle.read().strip()
     except OSError:
         pass
-    return zlib.crc32(key.encode())
+    return int.from_bytes(hashlib.blake2b(key.encode(), digest_size=8).digest(), "little", signed=True)
 
 
 def _all_ranks_agree(flag: bool, group: Any, device: torch.device) -> bool:
@@ -78,8 +78,12 @@ def create_peer_exchange(group: Any, *, width: int, timeout_ms: float = DEFAULT_
 
     import torch.distributed as dist
 
+    if int(width) <= 0 or not float(timeout_ms) > 0:
+        raise ValueError(f"create_peer_exchange needs width > 0 and timeout_ms > 0, got {width} and {timeout_ms}.")
     if not (dist.is_available() and dist.is_initialized()):
         return None
+    if group is None:
+        group = dist.group.WORLD
     rank, world_size = dist.get_rank(group), dist.get_world_size(group)
     device = torch.device("cuda", torch.cuda.current_device())
     collective_device = device if "nccl" in str(dist.get_backend(group)).lower() else torch.device("cpu")

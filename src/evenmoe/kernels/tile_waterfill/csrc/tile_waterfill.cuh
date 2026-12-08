@@ -27,6 +27,8 @@
 //   rank-pair messages under DeepEP). A failed exchange, a keep-local flag
 //   from any rank, or a cost beyond the 25-bit key keeps every row local,
 //   which is always valid.
+//
+// Needs SM80+ (__reduce_*_sync).
 
 #pragma once
 
@@ -186,9 +188,9 @@ __global__ void __launch_bounds__(kTwfThreads) twf_count_exchange_kernel(const I
       if (bad != 0) break;
     }
     if (bad > 0 && (atomicOr(&failed, bad) & kTwfFailMissed) == 0) {
-      printf("evenmoe waterfill: P2P count exchange failed on rank %d (epoch %d, peer %d, reason %d); "
+      printf("evenmoe waterfill: P2P count exchange failed on rank %d (epoch %d, peer %d, %s); "
              "this call keeps every shared row local\n",
-             rank, epoch, src, bad);
+             rank, epoch, src, bad == kTwfFailTimeout ? "timed out" : "slot overwritten by a later call");
     }
     if (bad != 0) continue;
     v = make_int4(v.x & 0xFFFF, v.y & 0xFFFF, v.z & 0xFFFF, v.w & 0xFFFF);
@@ -358,7 +360,10 @@ void twf_count_exchange(tvm::ffi::TensorView ids,
   // 16 bytes stay for the kernel's static shared memory (``failed``).
   RuntimeCheck(shared_bytes + 16 <= kTwfMaxSharedBytes, "waterfill tile mode: ", num_physical, " physical experts need ",
                shared_bytes, " bytes of shared memory for the count, above ", kTwfMaxSharedBytes);
+  RuntimeCheck(num_physical > 0, "waterfill tile mode needs at least one physical expert");
   RuntimeCheck(num_nv.unwrap() <= 1 && payload_words.unwrap() == (exchange ? 0 : w), "bad token_count / payload");
+  RuntimeCheck(!exchange || (num_ranks > 0 && num_ranks <= kTwfMaxRanks && timeout_ns > 0),
+               "P2P exchange needs 1..", kTwfMaxRanks, " ranks and a positive timeout");
   RuntimeCheck(!exchange || (num_peers.unwrap() == num_ranks && rank >= 0 && rank < num_ranks &&
                              gathered_rows.unwrap() == num_ranks && gathered_cols.unwrap() == w &&
                              e1.unwrap() == 2 && s1.unwrap() == 1 && buffer_words >= 2 * num_ranks * w),

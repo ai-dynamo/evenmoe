@@ -183,9 +183,9 @@ LPLB requires redundant replicas (`--ep-num-redundant-experts > 0`) and a record
 
 A grouped GEMM pays for whole `BLOCK_M`-row tiles, so in decode a rank's MoE time follows its tiles, not its rows. With `tile_rows` > 1 (policy metadata or `EVENMOE_WATERFILL_TILE_ROWS`; the default 1 is row-level Waterfill), Waterfill places decode's shared-expert rows in whole tiles of a plan that every rank computes from per-expert counts exchanged over NVLink P2P. Set `tile_rows` to the MoE kernel's `BLOCK_M`, for example 64 for DeepGEMM on SM90 (DeepEP masked grouped GEMM or MegaMoE).
 
-- **Decode only.** Every other call routes as `local` row-level Waterfill: other stages, an EP group without P2P (more than one host), after LPLB or with UltraEP, and on MegaMoE every call outside a decode CUDA graph (above `--cuda-graph-max-bs`, for example). No `enabled_stages` is needed, and it is rejected.
-- **Every EP rank must make every routing call** (an idle rank routes an empty batch), so on DeepEP the exchange also runs in prefill, costing about 3% of prefill throughput. A rank that misses calls cannot hang the others: the exchange times out, keeps that call local, and stops after 8 consecutive misses.
-- At most 32 EP ranks, no two-batch overlap. `WATERFILL_LOAD_VIEW` and `WATERFILL_CANDIDATES` do not apply to the tile plan (`WATERFILL_CANDIDATES` still applies to the local fallback).
+- **Decode only.** Every other call routes as `local` row-level Waterfill: other stages, an EP group without P2P (more than one host), with LPLB, UltraEP or METRO, and on MegaMoE every call outside a decode CUDA graph (above `--cuda-graph-max-bs`, for example). No `enabled_stages` is needed, and it is rejected.
+- **Every EP rank must make every routing call** (an idle rank routes an empty batch), so on DeepEP the exchange also runs in prefill, costing about 3% of prefill throughput (8 × H20, DeepSeek-V3 FP8, DeepEP normal, gsm8k and MMLU prompts). On MegaMoE every EP rank must replay the same decode CUDA graph or none (SGLang ensures it). A rank that misses calls cannot hang the others: the exchange times out, keeps that call local, and stops after 8 consecutive misses.
+- At most 32 EP ranks, no two-batch overlap, SM80 or newer. `WATERFILL_LOAD_VIEW` and `WATERFILL_CANDIDATES` do not apply to the tile plan (`WATERFILL_CANDIDATES` still applies to the local fallback).
 
 ### vLLM
 
