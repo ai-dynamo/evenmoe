@@ -178,26 +178,29 @@ LPLB requires redundant replicas (`--ep-num-redundant-experts > 0`) and a record
 
 #### MegaMoE on Hopper
 
-Install EvenMoE in the Python environment of the [SGLang fork at `7b5b0d4`](https://github.com/xutizhou/sglang-moe-lb-waterfill-dev/tree/7b5b0d4eaef7c485a4a3e4f50b7fb0a66720bca9). SGLang discovers the `evenmoe_megamoe` plugin on launch. Use a DeepSeek-V3 block-FP8 checkpoint on one NVLink-connected H20 node with TP, EP, and attention DP equal.
+Install EvenMoE in the serving environment of the [SGLang SM90 MegaMoE integration](https://github.com/xutizhou/sglang-moe-lb-waterfill-dev/pull/7). Use a DeepGEMM build with SM90 FP8 MegaMoE and a fixed expert placement. This example starts DeepSeek-V3 on one NVLink-connected H20 node.
 
 ```bash
-EVENMOE_SGLANG_MEGAMOE=fp8 EVENMOE_SGLANG_MEGAMOE_POLICY=lplb \
 SGLANG_OPT_DEEPGEMM_MEGA_MOE_NUM_MAX_TOKENS_PER_RANK=1024 \
 python -m sglang.launch_server \
-  --model-path /path/to/deepseek-v3 --trust-remote-code \
-  --tp 8 --ep 8 --attn-dp-size 8 --moe-a2a-backend megamoe \
-  --attention-backend flashinfer \
-  --ep-dispatch-algorithm static --ep-num-redundant-experts 32 \
-  --init-expert-location /path/to/eplb-placement.json \
-  --disable-shared-experts-fusion --chunked-prefill-size 8192 --max-running-requests 128 \
+  --model-path /path/to/DeepSeek-V3 --trust-remote-code \
+  --tp 8 --ep 8 --attn-dp-size 8 --attention-backend flashinfer \
+  --moe-a2a-backend megamoe --moe-load-balancer-algorithm metro \
+  --ep-num-redundant-experts 32 --init-expert-location /path/to/placement.json \
+  --chunked-prefill-size 8192 --max-running-requests 128 \
   --cuda-graph-backend-prefill disabled --cuda-graph-backend-decode disabled
 ```
 
-`fp8` uses SGLang's SM90 DeepGEMM runner. `nvfp4` converts the routed expert weights at load time and uses the public SM90 CuTe DSL runner in FlashInfer **0.7.4** (with NVSHMEM). Prepare the NVFP4 environment with FlashInfer 0.7.4 and install the fork with `--no-deps` to retain that version instead of its 0.7.2 pin. Both paths use the same server command.
+| Algorithm | Fixed-placement MegaMoE support |
+|---|---|
+| EPLB (L1) | Reuse a placement planned before serving and load it with `--init-expert-location`. |
+| `static`, `dynamic`, `dynamic_random` | Reuse the existing replica routers. |
+| `lplb` | Reuse the existing router and its EP logical-count collective. Supply redundant replicas. |
+| `waterfill` and supported combinations | Reuse the shared-expert router in local-load mode. The model needs a shared expert. |
+| `metro`, `metro+waterfill` | Enabled by this integration. METRO uses redundant replicas in decode and the static rule in prefill and mixed steps. |
+| `ultraep`, `ultraep+waterfill` | Enabled with fixed UltraEP quotas. Supply per-rank counts as `logical_count` of shape `[EP, layers, logical experts]` with `logical_count_layout: "rank_layer_expert"` in the initial placement JSON. SGLang plans placement and quotas once at startup. |
 
-The matching FlashInfer SM90 JIT cache speeds up NVFP4 weight preparation. For local NVLink communication, set `NVSHMEM_REMOTE_TRANSPORT=none`, `NVSHMEM_DISABLE_IBGDA=1`, and `NVSHMEM_DISABLE_CUDA_VMM=1`.
-
-Select `static`, `dynamic`, `dynamic_random`, `lplb`, `metro`, `static+waterfill`, `lplb+waterfill`, `ultraep`, or `ultraep+waterfill` with `EVENMOE_SGLANG_MEGAMOE_POLICY`. Use `--enforce-shared-experts-fusion` in place of `--disable-shared-experts-fusion` for Waterfill. UltraEP takes its own initial placement and manages online moves. Omit `--enable-eplb` and `--moe-load-balancer-algorithm` for plugin runs.
+Leave `--enable-eplb` unset for this integration. Use `--moe-load-balancer-algorithm` to select a policy. SGLang loads the experts into its native SM90 FP8 layout and passes EvenMoE's physical expert IDs and weights to MegaMoE.
 
 ### vLLM
 

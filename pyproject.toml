@@ -47,9 +47,6 @@ dev = [
     "mypy",
 ]
 
-[project.entry-points."sglang.srt.plugins"]
-evenmoe_megamoe = "evenmoe.adapters.sglang.megamoe:register"
-
 [project.urls]
 Homepage = "https://github.com/ai-dynamo/evenmoe"
 Repository = "https://github.com/ai-dynamo/evenmoe"
