@@ -152,15 +152,14 @@ def _waterfill_spec(algorithm):
 def test_tile_mode_capabilities_knobs_and_composition(monkeypatch):
     monkeypatch.setenv("EVENMOE_WATERFILL_TILE_ROWS", "24")
     spec = ROUTING_POLICY.resolve(RoutingPolicyConfig("waterfill"))
-    assert spec.rank_load is None and spec.exchanges_counts
+    assert spec.rank_load is None
     assert spec.requires_placement_state  # so the framework calls prepare_layer
     assert RoutingPipeline.from_value("static+waterfill").capabilities.requires_placement_state
     assert spec.supported_a2a_backends == ("deepep", "megamoe") and not spec.supports_concurrent_microbatches
-    assert _waterfill_spec("static+waterfill").exchanges_counts
+    assert _waterfill_spec("static+waterfill").rank_load is None
     for algorithm in ("lplb+waterfill", "ultraep+waterfill"):  # fall back to local row-level Waterfill
-        fallback = _waterfill_spec(algorithm)
-        assert fallback.rank_load == "local" and not fallback.exchanges_counts
-    collectives = object()  # never called: tile mode exchanges through ep_collectives
+        assert _waterfill_spec(algorithm).rank_load == "local"
+    collectives = object()  # never called: tile mode exchanges over P2P on collectives.device_group
     lb = MoELoadBalancer.from_algorithm(
         "waterfill", ep_size=R, source_rank=1, experts_per_rank=PER, collectives=collectives, a2a_backend="deepep"
     )
@@ -168,11 +167,12 @@ def test_tile_mode_capabilities_knobs_and_composition(monkeypatch):
     assert ROUTING_POLICY.resolve(RoutingPolicyConfig("waterfill", metadata={"tile_rows": 1})).rank_load == "global"
 
 
-def test_tile_mode_falls_back_without_collectives(monkeypatch):
+def test_tile_mode_without_collectives_routes_as_local_row_level_waterfill(monkeypatch):
     monkeypatch.setenv("EVENMOE_WATERFILL_TILE_ROWS", "64")
     lb = MoELoadBalancer.from_algorithm("waterfill", ep_size=R, source_rank=1, experts_per_rank=PER, collectives=None)
-    router = lb._routing_policies["waterfill"]
-    assert router.tile_mode is None and router.candidates == "routed"
+    tile_mode = lb._routing_policies["waterfill"].tile_mode
+    tile_mode.set_up_exchange()  # no EP process group: nothing to set up
+    assert not tile_mode.ready()
 
 
 @pytest.mark.parametrize("a2a_backend", ["deepep", "megamoe", None])
@@ -202,8 +202,8 @@ def test_tile_mode_config_errors(monkeypatch):
     assert ROUTING_POLICY.resolve(RoutingPolicyConfig("waterfill", metadata=tiled)).rank_load is None
     monkeypatch.delenv("WATERFILL_LOAD_VIEW")
     monkeypatch.delenv("WATERFILL_CANDIDATES")
-    gated = ROUTING_POLICY.resolve(RoutingPolicyConfig("waterfill", enabled_stages=frozenset({"decode"}), metadata=tiled))
-    assert gated.exchanges_counts  # the router applies the stages itself
+    with pytest.raises(ValueError, match="enabled_stages"):  # it picks decode itself
+        ROUTING_POLICY.resolve(RoutingPolicyConfig("waterfill", enabled_stages=frozenset({"decode"}), metadata=tiled))
     for bad in (0, -8, "x", 2.5, True):
         with pytest.raises(ValueError):
             ROUTING_POLICY.resolve(RoutingPolicyConfig("waterfill", metadata={"tile_rows": bad}))
@@ -362,13 +362,12 @@ def test_policy_through_the_orchestrator_and_the_adapter_including_an_idle_rank(
 
 
 @cuda
-@pytest.mark.parametrize("stages", [None, frozenset({"decode"}), frozenset({"prefill", "decode"})])
-def test_tile_mode_plans_decode_only_but_every_rank_still_exchanges(monkeypatch, stages):
+def test_tile_mode_plans_decode_only_but_every_rank_still_exchanges(monkeypatch):
     import evenmoe.kernels.tile_waterfill as twf
 
     dev = torch.device("cuda")
     snap = _snapshot(dev)
-    gated = RoutingPolicyConfig("waterfill", enabled_stages=stages, metadata={"tile_rows": 64})
+    gated = RoutingPolicyConfig("waterfill", metadata={"tile_rows": 64})
     count_and_exchange, calls = twf.count_and_exchange, []
 
     def exchange(physical, num_physical, token_count, peer_exchange, *, keep_local):
@@ -390,7 +389,7 @@ def test_tile_mode_plans_decode_only_but_every_rank_still_exchanges(monkeypatch,
         assert "waterfill" in dec.metadata["executed_policies"]  # called on every stage
         if stage is RoutingStage.DECODE:  # every rank flags nothing: the tile plan
             assert calls[-1] is False and dec.shared_expert_rank.shape == (20,)
-        else:  # this rank keeps its rows out of the plan and routes as local row-level Waterfill
+        else:  # this rank keeps every rank's rows out of the plan and routes as local row-level Waterfill
             assert calls[-1] is True
             assert torch.equal(dec.shared_expert_rank, row_lb.route_tokens(req).shared_expert_rank)
     assert len(calls) == 1 + len(RoutingStage)

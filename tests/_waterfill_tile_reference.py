@@ -94,4 +94,11 @@ def local_peer_exchanges(num_ranks, width, device="cuda", timeout_ms=2000.0):
     words = 2 * num_ranks * width
     buffers = torch.zeros(num_ranks, words, dtype=torch.int32, device=device)
     pointers = [int(buffers[r].data_ptr()) for r in range(num_ranks)]
-    return [PeerExchange.create(r, num_ranks, pointers, words, device, timeout_ms, (buffers,)) for r in range(num_ranks)]
+    return [
+        PeerExchange(
+            rank=r, world_size=num_ranks, peer_buffers=torch.tensor(pointers, dtype=torch.int64, device=device),
+            buffer_words=words, state=torch.zeros(2, dtype=torch.int32, device=device),
+            timeout_ns=int(timeout_ms * 1e6), _keepalive=(buffers,),
+        )
+        for r in range(num_ranks)
+    ]

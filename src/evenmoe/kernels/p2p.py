@@ -50,18 +50,6 @@ class PeerExchange:
     timeout_ns: int
     _keepalive: tuple[Any, ...] = field(default=(), repr=False)
 
-    @classmethod
-    def create(cls, rank: int, world_size: int, pointers: list[int], words: int, device, timeout_ms: float, keepalive):
-        return cls(
-            rank=rank,
-            world_size=world_size,
-            peer_buffers=torch.tensor(pointers, dtype=torch.int64, device=device),
-            buffer_words=words,
-            state=torch.zeros(2, dtype=torch.int32, device=device),
-            timeout_ns=int(timeout_ms * 1e6),
-            _keepalive=keepalive,
-        )
-
 
 def _host_key() -> int:
     key = socket.gethostname()
@@ -99,9 +87,8 @@ def create_peer_exchange(group: Any, *, width: int, timeout_ms: float = DEFAULT_
     dist.all_gather_into_tensor(hosts, torch.tensor([_host_key()], dtype=torch.int64, device=collective_device), group=group)
     reason = "the EP group spans more than one host" if bool((hosts != hosts[0]).any()) else ""
     words = 2 * world_size * int(width)
-    buffer: Tensor | None = None
+    buffer: Any = None
     handle: Any = None
-    symm_mem: Any = None
     if not reason:
         try:
             import torch.distributed._symmetric_memory as symm_mem
@@ -109,32 +96,44 @@ def create_peer_exchange(group: Any, *, width: int, timeout_ms: float = DEFAULT_
             buffer = symm_mem.empty(words, dtype=torch.int32, device=device)
         except _SETUP_ERRORS as exc:
             reason = f"symmetric memory unavailable ({exc})"
-    # Agree before the rendezvous (a collective) and again after it.
-    for phase in ("setup", "rendezvous"):
-        if not _all_ranks_agree(not reason, group, collective_device):
-            logger.info("P2P peer exchange disabled: %s", reason or "a peer cannot use it")
-            return None
-        if phase == "rendezvous":
-            break
+    # The rendezvous is a collective: every rank enters it or none does.
+    if _all_ranks_agree(not reason, group, collective_device):
         try:
-            enable = getattr(symm_mem, "enable_symm_mem_for_group", None)
-            group_name = getattr(group, "group_name", None)
-            if enable is not None and group_name is not None:
-                with warnings.catch_warnings():
-                    warnings.simplefilter("ignore", FutureWarning)  # deprecated no-op on newer torch
-                    try:
-                        enable(group_name)
-                    except _SETUP_ERRORS as exc:
-                        logger.debug("enable_symm_mem_for_group(%s): %s", group_name, exc)
+            _enable_symm_mem(symm_mem, group)
             handle = symm_mem.rendezvous(buffer, group)
             if len(handle.buffer_ptrs) != world_size or not all(handle.buffer_ptrs):
                 reason = "symmetric-memory rendezvous returned unusable peer pointers"
         except _SETUP_ERRORS as exc:
             reason = f"symmetric-memory rendezvous failed ({exc})"
-    assert buffer is not None and handle is not None
+    else:
+        reason = reason or "a peer cannot use it"
+    if not _all_ranks_agree(not reason, group, collective_device):
+        logger.info("P2P peer exchange disabled: %s", reason or "a peer cannot use it")
+        return None
     buffer.zero_()  # stale words could carry a matching tag
     torch.cuda.synchronize(device)
     _all_ranks_agree(True, group, collective_device)
-    return PeerExchange.create(
-        rank, world_size, [int(p) for p in handle.buffer_ptrs], words, device, float(timeout_ms), (buffer, handle)
+    return PeerExchange(
+        rank=rank,
+        world_size=world_size,
+        peer_buffers=torch.tensor([int(p) for p in handle.buffer_ptrs], dtype=torch.int64, device=device),
+        buffer_words=words,
+        state=torch.zeros(2, dtype=torch.int32, device=device),
+        timeout_ns=int(float(timeout_ms) * 1e6),
+        _keepalive=(buffer, handle),
     )
+
+
+def _enable_symm_mem(symm_mem: Any, group: Any) -> None:
+    """Older torch needs symmetric memory enabled per group; newer torch deprecates it as a no-op."""
+
+    enable = getattr(symm_mem, "enable_symm_mem_for_group", None)
+    group_name = getattr(group, "group_name", None)
+    if enable is None or group_name is None:
+        return
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore", FutureWarning)
+        try:
+            enable(group_name)
+        except _SETUP_ERRORS as exc:
+            logger.debug("enable_symm_mem_for_group(%s): %s", group_name, exc)

@@ -174,11 +174,11 @@ def section_b(me, ranks, dev, group):
     snap = snapshot(ranks, dev)
     inv = snap.default_physical_for_logical.cpu().to(torch.int64)
 
-    def balancer(tile, stages=None):
-        config = RoutingPolicyConfig("waterfill", enabled_stages=stages, metadata={"tile_rows": tile})
+    def balancer(tile):
+        config = RoutingPolicyConfig("waterfill", metadata={"tile_rows": tile})
         coll = WithGroup(group)
         lb = MoELoadBalancer.from_algorithm(
-            RoutingPipeline.from_value(["static", config]), ep_size=ranks, source_rank=me, experts_per_rank=PER, collectives=coll, ep_collectives=coll
+            RoutingPipeline.from_value(["static", config]), ep_size=ranks, source_rank=me, experts_per_rank=PER, collectives=coll
         )
         lb.on_placement_committed(snap)
         return lb
@@ -202,9 +202,9 @@ def section_b(me, ranks, dev, group):
             out = to_sglang_routing_output(dec, num_routed_experts=p, world_size=ranks, routed_scaling_factor=RSF)
             assert torch.equal(out.topk_ids[:n, K].cpu().to(torch.int64), want[:n] * (PER + 1) + PER)
             checked += 1
-    # Decode-only tile mode with the ranks in different stages: every rank still
-    # exchanges; a call with a prefilling rank keeps the decoding ranks' rows local.
-    lb = balancer(64, frozenset({"decode"}))
+    # Ranks in different stages: every rank still exchanges; a call with a
+    # prefilling rank keeps the decoding ranks' rows local.
+    lb = balancer(64)
     for step in range(6):
         n = nv_for(step, me, ranks)
         stage = "prefill" if step % 2 and me == 1 else "decode"
@@ -273,7 +273,7 @@ def section_c(me, ranks, dev, group):
     coll = WithGroup(group)
     lb = MoELoadBalancer.from_algorithm(
         RoutingPipeline.from_value(["static", RoutingPolicyConfig("waterfill", metadata={"tile_rows": 64})]),
-        ep_size=ranks, source_rank=me, experts_per_rank=PER, collectives=coll, ep_collectives=coll, a2a_backend="megamoe",
+        ep_size=ranks, source_rank=me, experts_per_rank=PER, collectives=coll, a2a_backend="megamoe",
     )
     lb.on_placement_committed(snap)
     tile_mode = lb._routing_policies["waterfill"].tile_mode
