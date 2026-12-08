@@ -60,11 +60,11 @@ def to_placement_request(
     of slots per rank, so the two are combined here rather than in Glue.
 
     ``old_physical_to_logical_map`` is vLLM's ``old_global_expert_indices``.
-    No EvenMoE L1 policy consumes a previous placement today, so it is carried in
-    ``metadata`` rather than being converted into ``PlacementRequest.current``:
-    building per-layer ``PlacementSnapshot`` objects that nothing reads would
-    cost real time on a 58-layer model.  Glue is responsible for slot
-    preservation until an EvenMoE policy claims this input.
+    It is carried in ``metadata`` and not converted into
+    ``PlacementRequest.current``, so a policy that reads the committed placement
+    (``MoELoadBalancer.placement_uses_committed``, e.g. ``adaptive``) plans
+    every layer as plain EPLB on vLLM.  Glue is responsible for slot
+    preservation.
 
     ``ep_rank`` is the caller's own EP rank -- vLLM runs one process per rank,
     so this call happens independently on each of them.  Only ``ultraep``
