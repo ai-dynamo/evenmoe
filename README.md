@@ -202,6 +202,8 @@ python -m sglang.launch_server \
 
 Leave `--enable-eplb` unset for this integration. Use `--moe-load-balancer-algorithm` to select a policy. SGLang loads the experts into its native SM90 FP8 layout and passes EvenMoE's physical expert IDs and weights to MegaMoE.
 
+For DeepSeek-V4.1-Flash-1017 text serving, use the fork's pinned `sglang-kernel` and default V4 attention backend. Add `--language-model-only`, supply a V4.1 placement, and set `SGLANG_DSV4_FP4_DEQUANT=1` to convert the checkpoint's FP4 expert weights to FP8 at load time.
+
 ### vLLM
 
 Use [vLLM `feat/vllm_mlb`](https://github.com/yunyang1999/vllm/tree/feat/vllm_mlb) with EvenMoE `main`. Install the fork as you would upstream vLLM, then EvenMoE into the same environment:
