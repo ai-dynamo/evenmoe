@@ -352,7 +352,7 @@ def test_policy_through_the_orchestrator_and_the_adapter_including_an_idle_rank(
         x = torch.cat([logical[s], torch.full((2, K), -1, dtype=torch.int64)]).to(torch.int32).to(dev)  # 2 padded rows
         req = to_routing_request(
             layer_id=0, logical_topk_ids=x, topk_weights=torch.rand(x.shape[0], K, device=dev), placement=snap,
-            token_count=torch.tensor([NV[s]], dtype=torch.int32, device=dev), routed_scaling_factor=2.5,
+            token_count=torch.tensor([NV[s]], dtype=torch.int32, device=dev), routed_scaling_factor=2.5, stage="decode",
         )
         dec = lb.route_tokens(req)
         want = ref.assign(_plan(full, tile), s, x.shape[0])
@@ -362,12 +362,13 @@ def test_policy_through_the_orchestrator_and_the_adapter_including_an_idle_rank(
 
 
 @cuda
-def test_enabled_stages_gate_the_plan_but_every_rank_still_exchanges(monkeypatch):
+@pytest.mark.parametrize("stages", [None, frozenset({"decode"}), frozenset({"prefill", "decode"})])
+def test_tile_mode_plans_decode_only_but_every_rank_still_exchanges(monkeypatch, stages):
     import evenmoe.kernels.tile_waterfill as twf
 
     dev = torch.device("cuda")
     snap = _snapshot(dev)
-    gated = RoutingPolicyConfig("waterfill", enabled_stages=frozenset({"decode"}), metadata={"tile_rows": 64})
+    gated = RoutingPolicyConfig("waterfill", enabled_stages=stages, metadata={"tile_rows": 64})
     count_and_exchange, calls = twf.count_and_exchange, []
 
     def exchange(physical, num_physical, token_count, peer_exchange, *, keep_local):
@@ -383,7 +384,7 @@ def test_enabled_stages_gate_the_plan_but_every_rank_still_exchanges(monkeypatch
     monkeypatch.setenv("WATERFILL_LOAD_VIEW", "local")
     row_lb = MoELoadBalancer.from_algorithm("static+waterfill", ep_size=R, source_rank=s, experts_per_rank=PER)
     monkeypatch.delenv("WATERFILL_LOAD_VIEW")
-    for stage in (RoutingStage.PREFILL, None, RoutingStage.DECODE, RoutingStage.IDLE):
+    for stage in (None, *RoutingStage):
         req = RoutingRequest(layer_id=0, logical_topk_ids=x, topk_weights=torch.rand(20, K, device=dev), placement=snap, stage=stage)
         dec = lb.route_tokens(req)
         assert "waterfill" in dec.metadata["executed_policies"]  # called on every stage
@@ -392,7 +393,7 @@ def test_enabled_stages_gate_the_plan_but_every_rank_still_exchanges(monkeypatch
         else:  # this rank keeps its rows out of the plan and routes as local row-level Waterfill
             assert calls[-1] is True
             assert torch.equal(dec.shared_expert_rank, row_lb.route_tokens(req).shared_expert_rank)
-    assert len(calls) == 4
+    assert len(calls) == 1 + len(RoutingStage)
 
 
 @cuda

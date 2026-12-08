@@ -24,10 +24,11 @@ cancels in the kernel's weights, so they are W times the ``local`` + ``all``
 weights; only the candidate set differs. Every path is sync-free.
 
 Tile mode (``tile_rows`` > 1, from metadata or ``EVENMOE_WATERFILL_TILE_ROWS``;
-set it to the MoE kernel's ``BLOCK_M``, the same on every rank): place the
-shared rows in whole GEMM tiles of a plan every rank computes from the
+set it to the MoE kernel's ``BLOCK_M``, the same on every rank), decode only:
+place the shared rows in whole GEMM tiles of a plan every rank computes from the
 exchanged per-expert counts
-(:mod:`evenmoe.kernels.tile_waterfill`). It replaces both options above: it
+(:mod:`evenmoe.kernels.tile_waterfill`); every other stage routes as ``local``
+row-level Waterfill. It replaces both options above: it
 exchanges the counts itself and may place a shared row on any rank. Every EP
 rank must make every exchanging call, idle ranks included (with an empty batch);
 after LPLB, without collectives and with UltraEP it falls back to ``local``
@@ -254,10 +255,10 @@ def _configure(config: RoutingPolicyConfig) -> RoutingPolicySpec:
         # its exchange is unsafe (after LPLB, without collectives) or with
         # UltraEP (not validated), it falls back to local row-level Waterfill;
         # on MegaMoE the router limits the exchange to decode CUDA graphs.
-        # ``enabled_stages`` gates the plan, not the exchange: the router is
-        # called on every stage (``exchanges_counts``), and a call
-        # in which some rank with rows is outside the enabled stages keeps
-        # every rank's rows local.
+        # It plans decode only (within ``enabled_stages``). The stage gates the
+        # plan, not the exchange: the router is called on every stage
+        # (``exchanges_counts``), and a call in which some rank with rows is
+        # outside those stages keeps every rank's rows local.
         return replace(
             ROUTING_POLICY,
             configure=None,
@@ -292,6 +293,17 @@ def _build_router(
         process_group=getattr(collectives, "device_group", None),
         a2a_backend=context.a2a_backend,
     )
+
+
+def _plans_stage(policy: RoutingPolicyConfig, stage: RoutingStage | None) -> bool:
+    """Whether tile mode plans ``stage``: decode only, within ``policy.enabled_stages``.
+
+    Its plan is built for decode's small batches and loses to row-level
+    Waterfill in prefill, so every other stage (and a request without a stage)
+    routes as local row-level Waterfill.
+    """
+
+    return stage is RoutingStage.DECODE and policy.allows_stage(stage)
 
 
 class _TileWaterfill:
@@ -368,11 +380,12 @@ class _TileWaterfill:
         return request.stage is RoutingStage.DECODE and torch.cuda.is_current_stream_capturing()
 
     def route(self, request: RoutingRequest, policy: RoutingPolicyConfig) -> RoutingDecision | None:
-        """The tile plan, or None on a rank outside ``policy.enabled_stages``.
+        """The tile plan, or None on a rank outside the stages tile mode plans.
 
         Every rank exchanges its counts on every exchanging call, so the
         exchange stays in step whatever stage each rank is in. A rank outside
-        the enabled stages flags its row; if any rank with rows flags it, K2
+        the stages tile mode plans (decode within ``enabled_stages``) flags its
+        row; if any rank with rows flags it, K2
         keeps every rank's rows local (always valid) and the flagged ranks
         route as local row-level Waterfill instead (None). A rank with no rows
         (an idle DP rank) does not veto the plan.
@@ -383,7 +396,7 @@ class _TileWaterfill:
         physical = request.routed_physical_topk_ids
         if not isinstance(physical, Tensor):
             raise TypeError("waterfill tile mode requires routed_physical_topk_ids as a torch.Tensor.")
-        in_stage = policy.allows_stage(request.stage)
+        in_stage = _plans_stage(policy, request.stage)
         rows, status = count_and_exchange(
             physical,
             self.num_ranks * self.experts_per_rank,

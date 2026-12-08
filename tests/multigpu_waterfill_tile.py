@@ -12,6 +12,10 @@ A) K1's P2P exchange against ``dist.all_gather`` of the host-mirror payloads and
 B) The whole policy (``static+waterfill`` with ``tile_rows``, through
    ``MoELoadBalancer.from_algorithm``) and the SGLang adapter over the P2P
    exchange, one balancer per swept tile; CUDA-graph replay.
+C) On MegaMoE: eager calls (any stage, some ranks skipping them) never touch
+   the exchange, a captured decode graph replayed by every rank gives the tile
+   plan, and a rank that runs eagerly while the others replay costs them
+   timed-out calls with rows kept local, then local routing, never a hang.
 
 Prints one PASS/FAIL line per section on rank 0 and exits non-zero on a failure.
 """
@@ -191,7 +195,7 @@ def section_b(me, ranks, dev, group):
             want = ref.assign(ref.plan(all_gather_rows(row.to(dev)).cpu(), num_physical=p, num_local_physical=PER, tile=tile), me, x.shape[0])
             req = to_routing_request(
                 layer_id=0, logical_topk_ids=x, topk_weights=w, placement=snap,
-                token_count=torch.tensor([n], dtype=torch.int32, device=dev), routed_scaling_factor=RSF,
+                token_count=torch.tensor([n], dtype=torch.int32, device=dev), routed_scaling_factor=RSF, stage="decode",
             )
             dec = lb.route_tokens(req)
             assert torch.equal(dec.shared_expert_rank.cpu().to(torch.int64), want)
@@ -228,7 +232,7 @@ def section_b(me, ranks, dev, group):
     def run():
         req = to_routing_request(
             layer_id=0, logical_topk_ids=x_buf, topk_weights=w_buf, placement=snap, token_count=nv_buf,
-            routed_scaling_factor=RSF,
+            routed_scaling_factor=RSF, stage="decode",
         )
         dec = lb.route_tokens(req)
         return dec, to_sglang_routing_output(dec, num_routed_experts=p, world_size=ranks, routed_scaling_factor=RSF)
@@ -262,13 +266,106 @@ def section_b(me, ranks, dev, group):
     return checked
 
 
+def section_c(me, ranks, dev, group):
+    p = ranks * PER
+    snap = snapshot(ranks, dev)
+    inv = snap.default_physical_for_logical.cpu().to(torch.int64)
+    coll = WithGroup(group)
+    lb = MoELoadBalancer.from_algorithm(
+        RoutingPipeline.from_value(["static", RoutingPolicyConfig("waterfill", metadata={"tile_rows": 64})]),
+        ep_size=ranks, source_rank=me, experts_per_rank=PER, collectives=coll, ep_collectives=coll, a2a_backend="megamoe",
+    )
+    lb.on_placement_committed(snap)
+    tile_mode = lb._routing_policies["waterfill"].tile_mode
+    assert tile_mode.decode_graphs_only and tile_mode.peer_exchange is not None
+    tile_mode.peer_exchange = create_peer_exchange(group, width=tile_mode.width, timeout_ms=50)
+    state = tile_mode.peer_exchange.state
+
+    def request(x, w, nv, stage):
+        return to_routing_request(
+            layer_id=0, logical_topk_ids=x, topk_weights=w, placement=snap, token_count=nv, routed_scaling_factor=RSF, stage=stage
+        )
+
+    checked = 0
+    # Eager: every stage, the last rank idle (skips TopK, so makes no call) on odd steps.
+    for step in range(6):
+        if step % 2 and me == ranks - 1:
+            continue
+        n = nv_for(step, me, ranks) + 1
+        x = batch(700 + 10 * step + me, n, p, dev)
+        stage = ("decode", "prefill", "mixed")[step % 3]
+        shared = lb.route_tokens(request(x, torch.rand(n, K, device=dev), n, stage)).shared_expert_rank
+        assert shared.shape == (n,) and bool(((shared >= 0) & (shared < ranks)).all())  # local row-level Waterfill
+        checked += 1
+    torch.cuda.synchronize()
+    assert state.tolist() == [0, 0], "an eager call must not touch the exchange"
+    # A decode graph, captured after an eager warm-up (as SGLang does) and replayed by every rank.
+    x_buf = torch.full((96, K), -1, dtype=torch.int32, device=dev)
+    w_buf = torch.rand(96, K, device=dev)
+    nv_buf = torch.zeros(1, dtype=torch.int32, device=dev)
+    stream = torch.cuda.Stream()
+    stream.wait_stream(torch.cuda.current_stream())
+    with torch.cuda.stream(stream):
+        lb.route_tokens(request(x_buf, w_buf, nv_buf, "decode"))
+    torch.cuda.current_stream().wait_stream(stream)
+    torch.cuda.synchronize()
+    dist.barrier()
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        g_shared = lb.route_tokens(request(x_buf, w_buf, nv_buf, "decode")).shared_expert_rank
+    torch.cuda.synchronize()
+    assert state.tolist() == [0, 0], "capture runs nothing"
+    dist.barrier()
+
+    def replay(step, eager_rank=None):
+        n = nv_for(step, me, ranks) % 90
+        x = batch(41 * step + me, 96, p, dev)
+        x[n:] = -1
+        torch.cuda.synchronize()
+        dist.barrier()
+        if me == eager_rank:  # this rank runs the step eagerly: no exchange
+            shared = lb.route_tokens(request(x[:n].contiguous(), w_buf[:n], n, "decode")).shared_expert_rank
+        else:
+            x_buf.copy_(x)
+            nv_buf.fill_(n)
+            graph.replay()
+            shared = g_shared
+        torch.cuda.synchronize()
+        return n, x, shared
+
+    for step in range(8):
+        n, x, shared = replay(step)
+        if step == 3:  # an eager prefill on every rank between replays
+            y = batch(55 + me, 5, p, dev)
+            lb.route_tokens(request(y, torch.rand(5, K, device=dev), 5, "prefill"))
+        row = ref.count_rows(inv[x.cpu().to(torch.int64).clamp(min=0)].masked_fill(x.cpu() < 0, -1), p, n)
+        want = ref.assign(ref.plan(all_gather_rows(row.to(dev)).cpu(), num_physical=p, num_local_physical=PER, tile=64), me, 96)
+        assert torch.equal(shared.cpu().to(torch.int64), want)
+        checked += 1
+    torch.cuda.synchronize()
+    assert state.tolist() == [8, 0], "one exchange per replay, none for eager calls"
+    # Rank 2 runs one step eagerly while the others replay; then every rank replays again. The others
+    # time out from then on and stop after 8 calls; rank 2, one epoch behind, reads their previous
+    # messages (valid, stale counts) until they stop, then times out 8 times and stops too.
+    eager = 2 % ranks
+    for step in range(20):
+        n, _, shared = replay(100 + step, eager if step == 0 else None)
+        if step == 0 and me != eager:
+            assert shared[:n].tolist() == [me] * n, "a timed-out call keeps every row local"
+        assert bool(((shared[:n] >= 0) & (shared[:n] < ranks)).all())
+        checked += 1
+    torch.cuda.synchronize()
+    assert int(state[1].item()) >= 8, "the counters stay out of step, so the exchange stops"
+    return checked
+
+
 def main():
     dist.init_process_group("nccl")
     me, ranks = dist.get_rank(), dist.get_world_size()
     torch.cuda.set_device(int(os.environ.get("LOCAL_RANK", me)))
     dev = torch.device("cuda", torch.cuda.current_device())
     failed = False
-    for name, section in (("A exchange", section_a), ("B policy", section_b)):
+    for name, section in (("A exchange", section_a), ("B policy", section_b), ("C MegaMoE decode graphs", section_c)):
         try:
             checked = section(me, ranks, dev, dist.group.WORLD)
             ok = torch.tensor([1], device=dev)
