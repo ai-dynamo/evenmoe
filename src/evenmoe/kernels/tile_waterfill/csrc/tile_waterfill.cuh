@@ -49,6 +49,7 @@ constexpr int kTwfPlanThreads = 256;  // K2
 constexpr int kTwfMaxRanks = 32;      // one warp lane per rank
 constexpr int kTwfValueMax = 0xFFFF;  // 16-bit payload values on the wire
 constexpr int kTwfFailTimeout = 1, kTwfFailOverwritten = 2, kTwfFailOverflow = 4, kTwfFailDisabled = 8;
+constexpr int kTwfFailMissed = kTwfFailTimeout | kTwfFailOverwritten;  // a peer out of step
 constexpr int kTwfMaxFailures = 8;  // consecutive failed exchanges before this process stops exchanging
 constexpr int kTwfRowWeight4 = 6;   // a routed row's weight against 4 per tile row (rho = 1.5)
 constexpr unsigned kTwfCostLimit = 1u << 25;  // key = cls(2) | cost(25) | rank(5)
@@ -174,14 +175,17 @@ __global__ void __launch_bounds__(kTwfThreads) twf_count_exchange_kernel(const I
       if ((a | b | c | d) == 0) break;
       if (a > 0 || b > 0 || c > 0 || d > 0) {
         bad = kTwfFailOverwritten;
-      } else if (*failed_v != 0) {
-        bad = -1;  // another thread gave up: the call keeps every row local anyway
+      } else if ((*failed_v & kTwfFailMissed) != 0) {
+        // Another thread found a peer out of step: the call keeps every row
+        // local anyway. An overflow alone still waits for every peer, so no
+        // rank runs ahead and overwrites a slot a peer has not read.
+        bad = -1;
       } else if (static_cast<long long>(twf_globaltimer() - start) > timeout_ns) {
         bad = kTwfFailTimeout;
       }
       if (bad != 0) break;
     }
-    if (bad > 0 && atomicOr(&failed, bad) == 0) {
+    if (bad > 0 && (atomicOr(&failed, bad) & kTwfFailMissed) == 0) {
       printf("evenmoe waterfill: P2P count exchange failed on rank %d (epoch %d, peer %d, reason %d); "
              "this call keeps every shared row local\n",
              rank, epoch, src, bad);
@@ -197,7 +201,7 @@ __global__ void __launch_bounds__(kTwfThreads) twf_count_exchange_kernel(const I
     state[0] = epoch;
     // Only a missed call counts toward stopping the exchange: an overflow (a
     // batch of 0xFFFF rows or more) is in step and keeps this call local.
-    state[1] = (failed & (kTwfFailTimeout | kTwfFailOverwritten)) ? state[1] + 1 : 0;
+    state[1] = (failed & kTwfFailMissed) ? state[1] + 1 : 0;
     if (state[1] == kTwfMaxFailures) {
       printf("evenmoe waterfill: WARNING rank %d stops the P2P count exchange after %d consecutive failures "
              "(a rank keeps missing routing calls); shared rows stay local from now on\n",
@@ -224,6 +228,14 @@ __global__ void __launch_bounds__(kTwfPlanThreads) twf_plan_assign_kernel(const 
   __shared__ int local_only;
   const int tid = threadIdx.x;
   const bool failed = status != nullptr && status[0] != 0;
+  if (failed) {  // the peers' rows may be unset: keep this rank's rows local without reading them
+    const int64_t my_nv = gathered[rank * width + num_physical];
+    for (int64_t i = static_cast<int64_t>(blockIdx.x) * kTwfPlanThreads + tid; i < num_tokens;
+         i += static_cast<int64_t>(gridDim.x) * kTwfPlanThreads) {
+      shared_rank[i] = static_cast<OutT>(i < my_nv ? rank : -1);
+    }
+    return;
+  }
   if (tid < 32) {
     rt[tid] = rr[tid] = 0;
     nvs[tid] = tid < num_ranks ? gathered[tid * width + num_physical] : 0;
@@ -266,7 +278,7 @@ __global__ void __launch_bounds__(kTwfPlanThreads) twf_plan_assign_kernel(const 
     const bool too_big = __any_sync(kFull, act && (reach >= static_cast<long long>(kTwfCostLimit) || nv < 0));
     const bool keep_local = __any_sync(kFull, act && nv > 0 && gathered[lane * width + num_physical + 1] != 0);
     int quota = 0;
-    if (failed || too_big || keep_local) {
+    if (too_big || keep_local) {
       quota = nv;
     } else {
       unsigned c = static_cast<unsigned>(cost);
@@ -290,7 +302,7 @@ __global__ void __launch_bounds__(kTwfPlanThreads) twf_plan_assign_kernel(const 
       if (lane >= o) q += qq;
     }
     if (act) quota_end[lane + 1] = q;
-    if (lane == 0) quota_end[0] = 0, local_only = failed || too_big || keep_local;
+    if (lane == 0) quota_end[0] = 0, local_only = too_big || keep_local;
   }
   __syncthreads();
   const int my_nv = nvs[rank];
@@ -343,7 +355,8 @@ void twf_count_exchange(tvm::ffi::TensorView ids,
   const int64_t w = twf_payload_width(static_cast<int>(num_physical));
   const int64_t shared_bytes = (w + num_physical) * static_cast<int64_t>(sizeof(int));
   const bool exchange = num_peers.unwrap() > 0;
-  RuntimeCheck(shared_bytes <= kTwfMaxSharedBytes, "waterfill tile mode: ", num_physical, " physical experts need ",
+  // 16 bytes stay for the kernel's static shared memory (``failed``).
+  RuntimeCheck(shared_bytes + 16 <= kTwfMaxSharedBytes, "waterfill tile mode: ", num_physical, " physical experts need ",
                shared_bytes, " bytes of shared memory for the count, above ", kTwfMaxSharedBytes);
   RuntimeCheck(num_nv.unwrap() <= 1 && payload_words.unwrap() == (exchange ? 0 : w), "bad token_count / payload");
   RuntimeCheck(!exchange || (num_peers.unwrap() == num_ranks && rank >= 0 && rank < num_ranks &&

@@ -185,7 +185,7 @@ A grouped GEMM pays for whole `BLOCK_M`-row tiles, so in decode a rank's MoE tim
 
 - **Decode only.** Every other call routes as `local` row-level Waterfill: other stages, an EP group without P2P (more than one host), after LPLB or with UltraEP, and on MegaMoE every call outside a decode CUDA graph (above `--cuda-graph-max-bs`, for example). No `enabled_stages` is needed, and it is rejected.
 - **Every EP rank must make every routing call** (an idle rank routes an empty batch), so on DeepEP the exchange also runs in prefill, costing about 3% of prefill throughput. A rank that misses calls cannot hang the others: the exchange times out, keeps that call local, and stops after 8 consecutive misses.
-- At most 32 EP ranks, no two-batch overlap. `WATERFILL_LOAD_VIEW` and `WATERFILL_CANDIDATES` do not apply.
+- At most 32 EP ranks, no two-batch overlap. `WATERFILL_LOAD_VIEW` and `WATERFILL_CANDIDATES` do not apply to the tile plan (`WATERFILL_CANDIDATES` still applies to the local fallback).
 
 ### vLLM
 

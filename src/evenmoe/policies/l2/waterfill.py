@@ -29,7 +29,8 @@ GEMM tiles of a plan every rank computes from the per-expert counts it
 exchanges over NVLink P2P (:mod:`evenmoe.kernels.tile_waterfill`). Every other
 call routes as ``local`` row-level Waterfill: other stages, no P2P, and on
 MegaMoE every call outside a decode CUDA graph capture. The options above do
-not apply to it.
+not apply to the tile plan (``WATERFILL_CANDIDATES`` still applies to that
+local fallback).
 """
 
 from __future__ import annotations
@@ -313,8 +314,11 @@ class _TileWaterfill:
         if self._set_up or self.num_ranks == 1 or self._process_group is None:
             return
         from evenmoe.kernels.p2p import create_peer_exchange
+        from evenmoe.kernels.tile_waterfill import warm_up
 
         self.peer_exchange = create_peer_exchange(self._process_group, width=self.width)
+        if self.peer_exchange is not None:
+            warm_up()
         self._set_up = True
 
     def ready(self) -> bool:

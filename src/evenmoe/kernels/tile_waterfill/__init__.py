@@ -59,6 +59,17 @@ def _plan_assign_module(out_dtype: torch.dtype) -> Module:
     )
 
 
+def warm_up() -> None:
+    """Build and load both kernels for every id dtype, outside CUDA graph capture.
+
+    On MegaMoE the first call that runs them is inside a decode graph capture.
+    """
+
+    for dtype in (torch.int32, torch.int64):
+        _count_exchange_module(dtype)
+        _plan_assign_module(dtype)
+
+
 def count_and_exchange(
     physical_ids: Tensor,
     num_physical: int,

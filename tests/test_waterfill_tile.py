@@ -238,6 +238,11 @@ def test_kernels_match_the_host_mirror(tile):
             for rank in range(ranks):
                 shared = plan_and_assign(gathered.cuda(), num_local_physical=per, rank=rank, num_tokens=nv[rank] + 2, tile_rows=tile, status=status)
                 assert torch.equal(shared.cpu(), ref.assign(want, rank, nv[rank] + 2))
+                if flag:  # a failed exchange leaves the peers' rows unset: K2 must not read them
+                    junk = gathered.clone()
+                    junk[torch.arange(ranks) != rank] = torch.iinfo(torch.int32).max
+                    shared = plan_and_assign(junk.cuda(), num_local_physical=per, rank=rank, num_tokens=nv[rank] + 2, tile_rows=tile, status=status)
+                    assert torch.equal(shared.cpu(), ref.assign(want, rank, nv[rank] + 2))
         for flagged in (0, ranks - 1):  # rank 0 is idle with seed 0: its flag does not count
             gathered_f = gathered.clone()
             gathered_f[flagged, ranks * per + 1] = 1
@@ -290,6 +295,49 @@ def test_a_rank_that_keeps_skipping_calls_cannot_stall_the_others():
             assert all(st & 1 for st in statuses)  # timed out, rows kept local
         else:
             assert statuses == [8] * (R - 1)  # stopped exchanging: no more waiting
+
+
+@cuda
+def test_an_overflowing_rank_still_waits_for_its_peers():
+    """Without host syncs, a rank that overflows on every call must not run ahead and overwrite slots."""
+    from evenmoe.kernels.tile_waterfill import count_and_exchange, payload_width
+
+    exchanges = ref.local_peer_exchanges(R, payload_width(P))
+    streams = [torch.cuda.Stream() for _ in range(R)]
+    big = _batch(7, 0xFFFF).to(torch.int32).cuda()
+    small = _batch(8, 4).to(torch.int32).cuda()
+    statuses = {r: [] for r in range(R)}
+    torch.cuda.synchronize()
+    for r in range(R):  # rank 0 enqueues all its calls before any peer
+        with torch.cuda.stream(streams[r]):
+            for _ in range(6):
+                x, nv = (big, 0xFFFF) if r == 0 else (small, 4)
+                statuses[r].append(count_and_exchange(x, P, nv, exchanges[r])[1])
+    torch.cuda.synchronize()
+    assert all(int(s.item()) == 4 for r in range(R) for s in statuses[r])  # overflow only, never out of step
+    assert all(ex.state.tolist() == [6, 0] for ex in exchanges)
+
+
+@cuda
+def test_the_exchange_epoch_wraps_around():
+    from evenmoe.kernels.tile_waterfill import count_and_exchange, payload_width
+
+    exchanges = ref.local_peer_exchanges(R, payload_width(P))
+    buffers = exchanges[0]._keepalive[0].view(R, 2, -1)  # [rank, parity, words]
+    for parity, last in ((0, 0xFFFC), (1, 0xFFFD)):  # what calls 0xFFFC and 0xFFFD left behind
+        buffers[:, parity] = (last << 16) - (1 << 32)  # the tag word as int32
+    for ex in exchanges:
+        ex.state[0] = 0xFFFD
+    streams = [torch.cuda.Stream() for _ in range(R)]
+    x = _batch(9, 4).to(torch.int32).cuda()
+    for call in range(5):  # epochs 0xFFFE, 0xFFFF, 0, 1, 2
+        outs = [None] * R
+        for r in range(R):
+            with torch.cuda.stream(streams[r]):
+                outs[r] = count_and_exchange(x, P, 4, exchanges[r])
+        torch.cuda.synchronize()
+        assert [int(status.item()) for _, status in outs] == [0] * R
+        assert all(int(ex.state[0].item()) == (0xFFFE + call) & 0xFFFF for ex in exchanges)
 
 
 @cuda
