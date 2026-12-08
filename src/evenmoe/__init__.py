@@ -12,6 +12,7 @@ from evenmoe.core.l2 import (
 from evenmoe.core.orchestrator import MoELoadBalancer
 from evenmoe.core.policy import (
     A2A_DEEPEP,
+    A2A_FLASHINFER_MEGAMOE,
     A2A_MEGAMOE,
     ExpertDeploymentConfig,
     InputTransformSpec,
@@ -40,6 +41,7 @@ from evenmoe.kernels.lplb import LPLBKernels
 
 __all__ = [
     "A2A_DEEPEP",
+    "A2A_FLASHINFER_MEGAMOE",
     "A2A_MEGAMOE",
     "ExpertDeploymentConfig",
     "InputTransformSpec",

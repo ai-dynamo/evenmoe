@@ -67,7 +67,11 @@ def test_pipeline_capabilities_hide_algorithm_selection_from_framework_glue():
     assert pipeline.capabilities.requires_post_topk_routing
     assert pipeline.capabilities.requires_placement_state
     assert pipeline.capabilities.routes_shared_expert
-    assert pipeline.capabilities.supported_a2a_backends == ("deepep", "megamoe")
+    assert pipeline.capabilities.supported_a2a_backends == (
+        "deepep",
+        "megamoe",
+        "flashinfer_megamoe",
+    )
     assert not pipeline.capabilities.requires_rank_dispatch_map
 
 
@@ -456,11 +460,21 @@ def test_waterfill_supports_deepep_and_megamoe(algorithm):
     assert RoutingPipeline.from_value(algorithm).capabilities.supported_a2a_backends == (
         "deepep",
         "megamoe",
+        "flashinfer_megamoe",
     )
 
 
 @pytest.mark.unit
-@pytest.mark.parametrize("algorithm", ["ultraep", "metro", "ultraep+waterfill", "metro+waterfill"])
+@pytest.mark.parametrize("algorithm", ["ultraep", "ultraep+waterfill"])
+def test_ultraep_supports_deepep_and_flashinfer_megamoe(algorithm):
+    assert RoutingPipeline.from_value(algorithm).capabilities.supported_a2a_backends == (
+        "deepep",
+        "flashinfer_megamoe",
+    )
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("algorithm", ["metro", "metro+waterfill"])
 def test_deepep_only_policy_keeps_its_restriction(algorithm):
     assert RoutingPipeline.from_value(algorithm).capabilities.supported_a2a_backends == ("deepep",)
 
