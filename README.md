@@ -176,6 +176,34 @@ Keep the launch flags and change the two selectors to switch algorithms:
 
 LPLB requires redundant replicas (`--ep-num-redundant-experts > 0`) and a recorded placement passed via `--init-expert-location` (produced once with `--enable-eplb`). [METRO](https://arxiv.org/abs/2512.09277) assigns each decode step's active replicated experts to ranks so every rank reads as few distinct expert weights as possible, and routes prefill and mixed steps with the static replica rule. It has been validated only on a fixed placement: keep `--ep-num-redundant-experts` and `--init-expert-location`, drop `--enable-eplb`, select `metro`, and retain DeepEP. On up to 32 EP ranks, METRO follows the greedy with at most 32 repair moves that shift experts off the busiest rank; a move never raises the busiest rank's count. Waterfill requires a shared-expert model. To run Waterfill without periodic EPLB, drop `--enable-eplb`/`--eplb-algorithm`, select `waterfill`, and retain DeepEP.
 
+#### MegaMoE on Hopper
+
+Install EvenMoE in the serving environment of the [SGLang SM90 MegaMoE integration](https://github.com/xutizhou/sglang-moe-lb-waterfill-dev/pull/7). Use a DeepGEMM build with SM90 FP8 MegaMoE and a fixed expert placement. This example starts DeepSeek-V3 on one NVLink-connected H20 node.
+
+```bash
+SGLANG_OPT_DEEPGEMM_MEGA_MOE_NUM_MAX_TOKENS_PER_RANK=1024 \
+python -m sglang.launch_server \
+  --model-path /path/to/DeepSeek-V3 --trust-remote-code \
+  --tp 8 --ep 8 --attn-dp-size 8 --attention-backend flashinfer \
+  --moe-a2a-backend megamoe --moe-load-balancer-algorithm metro \
+  --ep-num-redundant-experts 32 --init-expert-location /path/to/placement.json \
+  --chunked-prefill-size 8192 --max-running-requests 128 \
+  --cuda-graph-backend-prefill disabled --cuda-graph-backend-decode disabled
+```
+
+| Algorithm | Fixed-placement MegaMoE support |
+|---|---|
+| EPLB (L1) | Reuse a placement planned before serving and load it with `--init-expert-location`. |
+| `static`, `dynamic`, `dynamic_random` | Reuse the existing replica routers. |
+| `lplb` | Reuse the existing router and its EP logical-count collective. Supply redundant replicas. |
+| `waterfill` and supported combinations | Reuse the shared-expert router in local-load mode. The model needs a shared expert. |
+| `metro`, `metro+waterfill` | Enabled by this integration. METRO uses redundant replicas in decode and the static rule in prefill and mixed steps. |
+| `ultraep`, `ultraep+waterfill` | Enabled with fixed UltraEP quotas. Supply per-rank counts as `logical_count` of shape `[EP, layers, logical experts]` with `logical_count_layout: "rank_layer_expert"` in the initial placement JSON. SGLang plans placement and quotas once at startup. |
+
+Leave `--enable-eplb` unset for this integration. Use `--moe-load-balancer-algorithm` to select a policy. SGLang loads the experts into its native SM90 FP8 layout and passes EvenMoE's physical expert IDs and weights to MegaMoE.
+
+For DeepSeek-V4.1-Flash-1017 text serving, use the fork's pinned `sglang-kernel` and default V4 attention backend. Add `--language-model-only`, supply a V4.1 placement, and set `SGLANG_DSV4_FP4_DEQUANT=1` to convert the checkpoint's FP4 expert weights to FP8 at load time.
+
 ### vLLM
 
 Use [vLLM `feat/vllm_mlb`](https://github.com/yunyang1999/vllm/tree/feat/vllm_mlb) with EvenMoE `main`. Install the fork as you would upstream vLLM, then EvenMoE into the same environment:

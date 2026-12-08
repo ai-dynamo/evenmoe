@@ -451,18 +451,23 @@ def test_replica_policies_do_not_restrict_a2a_backend(algorithm):
 
 
 @pytest.mark.unit
-@pytest.mark.parametrize("algorithm", ["waterfill", "lplb+waterfill", "dynamic+waterfill"])
-def test_waterfill_supports_deepep_and_megamoe(algorithm):
+@pytest.mark.parametrize(
+    "algorithm",
+    [
+        "waterfill",
+        "lplb+waterfill",
+        "dynamic+waterfill",
+        "metro",
+        "metro+waterfill",
+        "ultraep",
+        "ultraep+waterfill",
+    ],
+)
+def test_policy_supports_deepep_and_megamoe(algorithm):
     assert RoutingPipeline.from_value(algorithm).capabilities.supported_a2a_backends == (
         "deepep",
         "megamoe",
     )
-
-
-@pytest.mark.unit
-@pytest.mark.parametrize("algorithm", ["ultraep", "metro", "ultraep+waterfill", "metro+waterfill"])
-def test_deepep_only_policy_keeps_its_restriction(algorithm):
-    assert RoutingPipeline.from_value(algorithm).capabilities.supported_a2a_backends == ("deepep",)
 
 
 @pytest.mark.unit
