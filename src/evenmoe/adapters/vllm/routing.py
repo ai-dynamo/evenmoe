@@ -160,6 +160,13 @@ def nearest_replica_table(
     ``counts`` ``[num_layers, num_logical]``) to get its map for every layer;
     the result is then ``[num_layers, num_logical]``. A 2-D call is one layer
     with a fresh generator, which matches SGLang only for the first layer.
+
+    The stack has to cover the same layers as SGLang's expert location
+    metadata, which spans all ``num_hidden_layers``, dense layers included.
+    vLLM's EPLB tables hold only the MoE layers, so on a model that starts with
+    dense layers, prepend their rows as SGLang's metadata holds them: the dense
+    rows draw from the shared generator too, and without them every MoE layer
+    after them differs. Take the MoE layers from the result's trailing rows.
     """
     import random
 

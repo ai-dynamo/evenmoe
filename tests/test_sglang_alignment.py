@@ -125,6 +125,37 @@ def test_static_map_matches_sglang_on_every_layer(num_logical, num_redundant, ep
         assert torch.equal(first, ours[0])
 
 
+@pytest.mark.parametrize("num_logical,num_redundant,ep_size,nnodes", SHAPES)
+def test_static_map_needs_the_dense_prefix(num_logical, num_redundant, ep_size, nnodes):
+    """SGLang's metadata covers every hidden layer, dense layers included.
+
+    vLLM's EPLB tables hold only the MoE layers, but the dense rows draw from
+    SGLang's shared generator too, so the MoE layers match only when the stack
+    passed in starts with the dense rows.
+    """
+    num_dense, num_layers = 2, 5
+    cand, counts, num_phy = multi_layer_placement(num_layers, num_logical, num_redundant)
+    args = types.SimpleNamespace(ep_size=ep_size, nnodes=nnodes)
+    kwargs = {
+        "num_local_physical_experts": num_phy // ep_size,
+        "num_gpus_per_node": ep_size // nnodes,
+    }
+
+    moe_only_differs = False
+    for rank in range(ep_size):
+        theirs = ref.compute_logical_to_rank_dispatch_physical_map(
+            args, cand.clone(), ep_size=ep_size,
+            num_physical_experts=num_phy, ep_rank=rank,
+        ).to(torch.int64)
+        ours = nearest_replica_table(cand, counts, ep_rank=rank, **kwargs)
+        assert torch.equal(theirs[num_dense:], ours[num_dense:]), (
+            f"rank {rank}: MoE layers differ with the dense prefix passed in"
+        )
+        moe_only = nearest_replica_table(cand[num_dense:], counts[num_dense:], ep_rank=rank, **kwargs)
+        moe_only_differs |= not torch.equal(theirs[num_dense:], moe_only)
+    assert moe_only_differs, "dropping the dense rows should change the MoE layers' even share"
+
+
 def test_static_map_rejects_mismatched_ranks():
     cand, counts, num_phy = multi_layer_placement(2, 16, 4)
     with pytest.raises(ValueError, match="expects candidates"):
