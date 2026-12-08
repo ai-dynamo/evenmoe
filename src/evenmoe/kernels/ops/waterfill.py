@@ -128,10 +128,13 @@ def _waterfill_select_kernel(
 
     # Candidate ranks of each token, one bit per rank in 32-rank int32 words:
     # rank r lives in word r // 32 at bit r % 32. Unused with ALLOW_ALL_RANKS.
+    # Laid out [MASK_WORDS_PAD, BLOCK_SIZE] so the token axis is the inner one,
+    # as in the [BLOCK_SIZE] vectors: each thread keeps all mask words of its
+    # token in registers, and EP > 32 needs no layout conversion per mask access.
     word_idx = tl.arange(0, MASK_WORDS_PAD)
     candidate_words = tl.where(
-        word_idx[None, :] == source_rank // 32,
-        tl.full([BLOCK_SIZE, MASK_WORDS_PAD], 1, dtype=tl.int32) << (source_rank % 32),
+        word_idx[:, None] == source_rank // 32,
+        tl.full([MASK_WORDS_PAD, BLOCK_SIZE], 1, dtype=tl.int32) << (source_rank % 32),
         0,
     )
 
@@ -165,12 +168,12 @@ def _waterfill_select_kernel(
             )
             target_rank_i32 = target_rank.to(tl.int32)
             bit = tl.full([BLOCK_SIZE], 1, dtype=tl.int32) << (target_rank_i32 % 32)
-            hit = (word_idx[None, :] == (target_rank_i32 // 32)[:, None]) & (
+            hit = (word_idx[:, None] == (target_rank_i32 // 32)[None, :]) & (
                 valid & mask
-            )[:, None]
+            )[None, :]
             candidate_words = tl.where(
                 hit,
-                candidate_words | bit[:, None],
+                candidate_words | bit[None, :],
                 candidate_words,
             )
 
@@ -256,6 +259,6 @@ def _is_candidate(candidate_words, word_idx, rank, ALLOW_ALL_RANKS: tl.constexpr
     """Whether ``rank`` is in each token's candidate set."""
 
     if ALLOW_ALL_RANKS:
-        return tl.full([candidate_words.shape[0]], 1, dtype=tl.int1)
-    word = tl.sum(tl.where(word_idx[None, :] == rank // 32, candidate_words, 0), axis=1)
+        return tl.full([candidate_words.shape[1]], 1, dtype=tl.int1)
+    word = tl.sum(tl.where(word_idx[:, None] == rank // 32, candidate_words, 0), axis=0)
     return ((word >> (rank % 32)) & 1) == 1
