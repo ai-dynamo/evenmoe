@@ -10,6 +10,7 @@ from typing import TYPE_CHECKING
 from evenmoe.adapters.sglang import placement as placement_adapter
 from evenmoe.core.policy import (
     A2A_DEEPEP,
+    A2A_FLASHINFER_MEGAMOE,
     A2A_MEGAMOE,
     ExpertDeploymentConfig,
     RoutingCapabilities,
@@ -29,7 +30,11 @@ if TYPE_CHECKING:
 
 
 # SGLang --moe-a2a-backend -> EvenMoE backend name.
-_SGLANG_A2A_BACKENDS = {"deepep": A2A_DEEPEP, "megamoe": A2A_MEGAMOE}
+_SGLANG_A2A_BACKENDS = {
+    "deepep": A2A_DEEPEP,
+    "megamoe": A2A_MEGAMOE,
+    "flashinfer_megamoe": A2A_FLASHINFER_MEGAMOE,
+}
 
 
 def a2a_backend_from_sglang(name: str | None) -> str | None:

@@ -21,7 +21,7 @@ from evenmoe import (
     RoutingRequest,
     RoutingStage,
 )
-from evenmoe.core.policy import A2A_DEEPEP, A2A_MEGAMOE
+from evenmoe.core.policy import A2A_DEEPEP, A2A_FLASHINFER_MEGAMOE, A2A_MEGAMOE
 from evenmoe.kernels.ops.counting import count_routed_per_rank
 
 
@@ -871,12 +871,15 @@ def _waterfill_step(mlb):
 
 
 @pytest.mark.unit
-def test_from_algorithm_keeps_global_waterfill_with_collectives_on_deepep(monkeypatch, caplog):
+@pytest.mark.parametrize("a2a_backend", [A2A_DEEPEP, A2A_FLASHINFER_MEGAMOE])
+def test_from_algorithm_keeps_global_waterfill_with_collectives_on_deepep(
+    monkeypatch, caplog, a2a_backend
+):
     monkeypatch.delenv("WATERFILL_LOAD_VIEW")
     with caplog.at_level("WARNING"):
         mlb = MoELoadBalancer.from_algorithm(
             "waterfill", ep_size=2, source_rank=0, experts_per_rank=2,
-            collectives=_RecordingCollectives(torch.zeros(4)), a2a_backend=A2A_DEEPEP,
+            collectives=_RecordingCollectives(torch.zeros(4)), a2a_backend=a2a_backend,
         )
 
     assert _waterfill_step(mlb).rank_load == "global"
