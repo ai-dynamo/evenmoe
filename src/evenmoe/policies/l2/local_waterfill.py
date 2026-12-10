@@ -22,6 +22,7 @@ from __future__ import annotations
 import logging
 import math
 import os
+from typing import Any
 
 import torch
 from torch import Tensor
@@ -45,6 +46,32 @@ from evenmoe.kernels.ops.local_waterfill import (
     normalize_num_token_non_padded_cuda,
     update_local_waterfill_tables_inplace,
 )
+from evenmoe.kernels.ops.p2p_tile_waterfill import (
+    DEFAULT_TILE_M_LARGE,
+    DEFAULT_TILE_M_SMALL,
+    DEFAULT_TILE_M_THRESHOLD,
+    DEFAULT_WF_SWEEPS,
+    P2pTileWaterfillTables,
+    build_p2p_tile_waterfill_tables,
+    p2p_tile_waterfill_route_inplace,
+    update_p2p_tile_waterfill_tables_inplace,
+)
+from evenmoe.kernels.ops.p2p_tile_waterfill import (
+    MAX_LOGICAL as P2P_MAX_LOGICAL,
+)
+from evenmoe.kernels.ops.p2p_tile_waterfill import (
+    MAX_RANKS as P2P_MAX_RANKS,
+)
+from evenmoe.kernels.ops.p2p_tile_waterfill import (
+    SCRATCH_INTS as P2P_SCRATCH_INTS,
+)
+from evenmoe.kernels.ops.p2p_tile_waterfill import (
+    payload_width as p2p_payload_width,
+)
+from evenmoe.kernels.ops.p2p_tile_waterfill import (
+    warmup as p2p_warmup,
+)
+from evenmoe.kernels.p2p import PeerExchange, create_peer_exchange
 from evenmoe.policies.l2.replica import route_dynamic_replicas
 
 logger = logging.getLogger(__name__)
@@ -72,6 +99,14 @@ class LocalWaterfillL2Router(TokenRouter):
         collapse_max_k: int = DEFAULT_COLLAPSE_MAX_K,
         source_rank: int = -1,
         rank_seed: int = 0,
+        process_group: object | None = None,
+        p2p_tile_wf: bool = False,
+        tile_m_override: int = 0,
+        tile_m_small: int = DEFAULT_TILE_M_SMALL,
+        tile_m_large: int = DEFAULT_TILE_M_LARGE,
+        tile_m_threshold: int = DEFAULT_TILE_M_THRESHOLD,
+        wf_sweeps: int = DEFAULT_WF_SWEEPS,
+        p2p_allow_cudagraph: bool = False,
     ) -> None:
         if num_gpus <= 0:
             raise ValueError(f"num_gpus must be positive; got {num_gpus}.")
@@ -95,15 +130,44 @@ class LocalWaterfillL2Router(TokenRouter):
             raise ValueError(f"collapse_max_k must be >= 0; got {self.collapse_max_k}.")
         self.source_rank = int(source_rank)
         self.rank_seed = int(rank_seed)
+        self._process_group = process_group
+        self.p2p_tile_wf = bool(p2p_tile_wf)
+        self.tile_m_override = int(
+            os.environ.get("EVENMOE_P2P_TILE_M", tile_m_override)
+        )
+        self.tile_m_small = int(
+            os.environ.get("EVENMOE_P2P_TILE_M_SMALL", tile_m_small)
+        )
+        self.tile_m_large = int(
+            os.environ.get("EVENMOE_P2P_TILE_M_LARGE", tile_m_large)
+        )
+        self.tile_m_threshold = int(
+            os.environ.get("EVENMOE_P2P_TILE_M_THRESHOLD", tile_m_threshold)
+        )
+        self.wf_sweeps = int(os.environ.get("EVENMOE_P2P_WF_SWEEPS", wf_sweeps))
+        self.p2p_allow_cudagraph = (
+            os.environ.get("EVENMOE_P2P_ALLOW_CUDAGRAPH", "0") == "1"
+            if not p2p_allow_cudagraph
+            else True
+        )
         self._log_stats = os.environ.get("EVENMOE_LOCAL_WF_LOG_STATS", "0") == "1"
         self._wf_active_calls = 0
         self._wf_fallback_calls = 0
         self._tables: dict[int, LocalWaterfillTables] = {}
+        self._p2p_tables: dict[int, P2pTileWaterfillTables] = {}
+        self._p2p_init_attempted = False
+        self._peer_exchange: PeerExchange | None = None
+        self._p2p_status: Tensor | None = None
+        self._p2p_warmed = False
+        self._p2p_top_k: int = 1
+        self._p2p_empty_ids: dict[tuple[torch.device, int], Tensor] = {}
+        self._p2p_scratch: dict[tuple[torch.device, int], Tensor] = {}
+        self._p2p_graph_scratch: list[Tensor] = []
         self._scratch: dict[tuple[torch.device, int, int], tuple[Tensor, Tensor]] = {}
         self._ro_scratch: dict[tuple[torch.device, int], tuple[Tensor, Tensor]] = {}
         self._graph_scratch: list[tuple[Tensor, Tensor]] = []
-        self._lut_fn_i32 = None
-        self._lut_fn_i64 = None
+        self._lut_fn_i32: Any = None
+        self._lut_fn_i64: Any = None
 
     def _get_scratch(
         self,
@@ -149,6 +213,166 @@ class LocalWaterfillL2Router(TokenRouter):
             self._scratch[key] = pair
         return pair
 
+    def _ensure_p2p(
+        self,
+        *,
+        num_logical: int,
+        num_ranks: int,
+        device: torch.device,
+    ) -> None:
+        if self._p2p_init_attempted:
+            return
+        if not self.p2p_tile_wf or self._process_group is None:
+            self._p2p_init_attempted = True
+            return
+        if (
+            device.type != "cuda"
+            or num_ranks <= 1
+            or num_ranks > P2P_MAX_RANKS
+            or num_logical <= 0
+            or num_logical > P2P_MAX_LOGICAL
+            or not cuda_kernel_available()
+        ):
+            self._p2p_init_attempted = True
+            return
+        if torch.cuda.is_current_stream_capturing():
+            return
+        self._p2p_init_attempted = True
+        width = p2p_payload_width(num_logical)
+        self._peer_exchange = create_peer_exchange(self._process_group, width=width)
+        if self._peer_exchange is not None:
+            self._p2p_status = torch.zeros(1, dtype=torch.int32, device=device)
+            if not self._p2p_warmed:
+                self._p2p_warmed = True
+                p2p_warmup(torch.int32)
+                p2p_warmup(torch.int64)
+            logger.info(
+                "EvenMoE Auto L2 P2P Tile-Waterfill active: rank=%d/%d E=%d width=%d "
+                "tile_m=(override=%d, small=%d, large=%d, thr=%d) sweeps=%d",
+                self._peer_exchange.rank,
+                self._peer_exchange.world_size,
+                num_logical,
+                width,
+                self.tile_m_override,
+                self.tile_m_small,
+                self.tile_m_large,
+                self.tile_m_threshold,
+                self.wf_sweeps,
+            )
+
+    def _prepare_p2p_layer(
+        self,
+        layer_id: int,
+        physical_to_logical_map: Tensor,
+        *,
+        num_logical: int,
+        num_ranks: int,
+        device: torch.device,
+        source_rank: int,
+    ) -> None:
+        if (
+            not self.p2p_tile_wf
+            or device.type != "cuda"
+            or num_ranks <= 1
+            or num_ranks > P2P_MAX_RANKS
+            or num_logical <= 0
+            or num_logical > P2P_MAX_LOGICAL
+        ):
+            return
+        self._ensure_p2p(num_logical=num_logical, num_ranks=num_ranks, device=device)
+        if self._peer_exchange is None:
+            return
+        eff_rank = source_rank if source_rank >= 0 else self._peer_exchange.rank
+        existing = self._p2p_tables.get(layer_id)
+        if (
+            existing is not None
+            and existing.num_logical == num_logical
+            and existing.num_ranks == num_ranks
+            and existing.single_phy.device == device
+        ):
+            update_p2p_tile_waterfill_tables_inplace(
+                existing,
+                physical_to_logical_map,
+                source_rank=eff_rank,
+            )
+            return
+        self._p2p_tables[layer_id] = build_p2p_tile_waterfill_tables(
+            physical_to_logical_map,
+            num_logical=num_logical,
+            num_ranks=num_ranks,
+            source_rank=eff_rank,
+            device=device,
+        )
+
+    def p2p_active_for_layer(self, layer_id: int) -> bool:
+        """True when all EP ranks will run the lockstep P2P tile-waterfill kernel.
+
+        Depends ONLY on rank-invariant state (symmetric-memory rendezvous,
+        committed layer placement ``num_partial_rep``, and CUDA graph capture
+        mode), so every EP rank always makes the exact same enter/skip decision.
+
+        - Decode CUDA graphs (stream capturing) bypass P2P unless explicitly
+          enabled via ``p2p_allow_cudagraph`` so small memory-bound decode
+          batches keep the zero-collective fast path without paying per-layer
+          NVLink P2P exchange latency.
+        - Layers with zero cross-GPU partial replicas (every expert is either
+          single-GPU or full-rank replicated across all EP ranks) bypass P2P
+          and hit the zero-collective fused LUT fast path.
+        """
+        if self._peer_exchange is None:
+            return False
+        tbl = self._p2p_tables.get(layer_id)
+        if tbl is None:
+            return False
+        if torch.cuda.is_available() and torch.cuda.is_current_stream_capturing():
+            return self.p2p_allow_cudagraph
+        return tbl.num_partial_rep > 0
+
+    def _get_p2p_scratch(self, device: torch.device) -> Tensor:
+        if torch.cuda.is_current_stream_capturing():
+            cap_buf = torch.zeros(P2P_SCRATCH_INTS, dtype=torch.int32, device=device)
+            self._p2p_graph_scratch.append(cap_buf)
+            return cap_buf
+        stream_id = int(torch.cuda.current_stream(device).cuda_stream)
+        key = (device, stream_id)
+        existing = self._p2p_scratch.get(key)
+        if existing is None:
+            existing = torch.zeros(P2P_SCRATCH_INTS, dtype=torch.int32, device=device)
+            self._p2p_scratch[key] = existing
+        return existing
+
+    def route_inplace_empty(
+        self,
+        layer_id: int,
+        device: torch.device,
+        *,
+        top_k: int | None = None,
+    ) -> None:
+        """Participate in a lockstep P2P epoch when this DP rank has 0 tokens."""
+        if not self.p2p_active_for_layer(layer_id):
+            return
+        tbl = self._p2p_tables[layer_id]
+        eff_k = max(1, int(self._p2p_top_k if top_k is None else top_k))
+        ekey = (device, eff_k)
+        empty_ids = self._p2p_empty_ids.get(ekey)
+        if empty_ids is None:
+            empty_ids = torch.empty((0, eff_k), dtype=torch.int32, device=device)
+            self._p2p_empty_ids[ekey] = empty_ids
+        p2p_tile_waterfill_route_inplace(
+            empty_ids,
+            tbl,
+            exchange=self._peer_exchange,
+            status=self._p2p_status,
+            scratch=self._get_p2p_scratch(device),
+            num_token_non_padded=None,
+            tile_m_override=self.tile_m_override,
+            tile_m_small=self.tile_m_small,
+            tile_m_large=self.tile_m_large,
+            tile_m_threshold=self.tile_m_threshold,
+            wf_sweeps=self.wf_sweeps,
+            mask_padded=False,
+        )
+
     def prepare_layer_map(
         self,
         layer_id: int,
@@ -181,6 +405,14 @@ class LocalWaterfillL2Router(TokenRouter):
                 local_affinity=self.local_affinity,
                 collapse_max_k=self.collapse_max_k,
             )
+            self._prepare_p2p_layer(
+                layer_id,
+                physical_to_logical_map,
+                num_logical=num_logical,
+                num_ranks=ranks,
+                device=target_device,
+                source_rank=eff_rank,
+            )
             return existing
         tables = build_local_waterfill_tables(
             physical_to_logical_map,
@@ -194,6 +426,14 @@ class LocalWaterfillL2Router(TokenRouter):
         self._tables[layer_id] = tables
         if target_device.type == "cuda" and not torch.cuda.is_current_stream_capturing():
             self._get_scratch(target_device, num_logical, read_only=True)
+        self._prepare_p2p_layer(
+            layer_id,
+            physical_to_logical_map,
+            num_logical=num_logical,
+            num_ranks=ranks,
+            device=target_device,
+            source_rank=eff_rank,
+        )
         return tables
 
     def prepare_layer(self, placement: PlacementSnapshot) -> None:
@@ -224,6 +464,33 @@ class LocalWaterfillL2Router(TokenRouter):
         tables = self._tables.get(layer_id)
         if tables is None:
             raise RuntimeError(f"Layer {layer_id} was not prepared for LocalWaterfillL2Router.")
+
+        # Lockstep single-node NVLink P2P Tile-Aware Local-First Waterfill fast path.
+        if (
+            self.p2p_active_for_layer(layer_id)
+            and logical_topk_ids.is_cuda
+            and logical_topk_ids.ndim == 2
+            and logical_topk_ids.dtype in (torch.int32, torch.int64)
+            and cuda_kernel_available()
+        ):
+            if logical_topk_ids.shape[1] > 0:
+                self._p2p_top_k = int(logical_topk_ids.shape[1])
+            p2p_tbl = self._p2p_tables[layer_id]
+            return p2p_tile_waterfill_route_inplace(
+                logical_topk_ids,
+                p2p_tbl,
+                exchange=self._peer_exchange,
+                status=self._p2p_status,
+                scratch=self._get_p2p_scratch(logical_topk_ids.device),
+                num_token_non_padded=num_token_non_padded,
+                tile_m_override=self.tile_m_override,
+                tile_m_small=self.tile_m_small,
+                tile_m_large=self.tile_m_large,
+                tile_m_threshold=self.tile_m_threshold,
+                wf_sweeps=self.wf_sweeps,
+                mask_padded=(num_token_non_padded is not None),
+            )
+
         eff_passes = self.passes if passes is None else passes
         use_static_cdf = eff_passes < 0 or (
             eff_passes == 0 and (tables.local_affinity > 0.0 or tables.collapse_max_k >= 2)
@@ -317,7 +584,8 @@ class LocalWaterfillL2Router(TokenRouter):
                 num_ranks=placement.ep_size,
             )
 
-        if num_tokens < self.min_tokens or not tables.has_replicated:
+        p2p_active = self.p2p_active_for_layer(request.layer_id)
+        if not p2p_active and (num_tokens < self.min_tokens or not tables.has_replicated):
             routed = route_dynamic_replicas(
                 topk_ids,
                 placement.logical_to_physical_candidates,
@@ -330,16 +598,30 @@ class LocalWaterfillL2Router(TokenRouter):
             )
 
         out = topk_ids.clone().contiguous()
-        self.route_inplace(request.layer_id, out, my_rank=self.source_rank)
+        token_count = (
+            request.token_count if isinstance(request.token_count, Tensor) else None
+        )
+        self.route_inplace(
+            request.layer_id,
+            out,
+            my_rank=self.source_rank,
+            num_token_non_padded=token_count,
+        )
         return RoutingDecision(
             routed_physical_topk_ids=out,
             topk_weights=request.topk_weights,
-            metadata={"policy": policy.name, "mode": "local_waterfill"},
+            metadata={
+                "policy": policy.name,
+                "mode": "p2p_tile_waterfill" if p2p_active else "local_waterfill",
+            },
         )
 
 
 def _build_router(context: RouterBuildContext) -> LocalWaterfillL2Router:
     is_megamoe = context.options.get("a2a_backend") == A2A_MEGAMOE
+    collectives = context.options.get("ep_collectives")
+    p2p_env = os.environ.get("EVENMOE_AUTO_P2P_TILE_WF", "0")
+    use_p2p = is_megamoe and (p2p_env == "1")
     return LocalWaterfillL2Router(
         num_gpus=context.ep_size,
         min_tokens=1 if is_megamoe else DEFAULT_MIN_TOKENS,
@@ -347,6 +629,8 @@ def _build_router(context: RouterBuildContext) -> LocalWaterfillL2Router:
         local_affinity=1.0 if is_megamoe else DEFAULT_LOCAL_AFFINITY,
         source_rank=context.source_rank,
         rank_seed=context.source_rank * 2654435761,
+        process_group=getattr(collectives, "device_group", None),
+        p2p_tile_wf=use_p2p,
     )
 
 

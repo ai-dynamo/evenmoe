@@ -70,6 +70,10 @@ class _SGLangCollectives:
     def world_size(self) -> int:
         return self.context.parallel.moe_ep_group.world_size
 
+    @property
+    def device_group(self):
+        return self.context.parallel.moe_ep_group.device_group
+
     def all_reduce_sum(self, payload):
         return self.context.parallel.moe_ep_group.all_reduce(payload)
 
@@ -158,6 +162,7 @@ def to_load_balancer_kwargs(context: RuntimeContext) -> dict:
         "source_rank": context.parallel.moe_ep_rank,
         "experts_per_rank": layout["num_local_physical_experts"],
         "collectives": _SGLangCollectives(context),
+        "a2a_backend": a2a_backend_from_sglang(getattr(moe, "moe_a2a_backend", None)),
     }
 
 

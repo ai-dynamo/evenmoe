@@ -168,6 +168,8 @@ class MoELoadBalancer:
             pipeline = parsed
 
         context_options = dict(options)
+        if collectives is not None:
+            context_options.setdefault("ep_collectives", collectives)
         if deployment is not None and deployment.a2a_backend is not None:
             context_options.setdefault("a2a_backend", deployment.a2a_backend)
         context = RouterBuildContext(
@@ -230,9 +232,15 @@ class MoELoadBalancer:
         pipeline = selection.routing_pipeline
         if self._router_build_context is not None:
             build_ctx = self._router_build_context
-            if deployment.a2a_backend is not None:
-                build_opts = dict(build_ctx.options)
-                build_opts.setdefault("a2a_backend", deployment.a2a_backend)
+            build_opts = dict(build_ctx.options)
+            changed = False
+            if self._collectives is not None and "ep_collectives" not in build_opts:
+                build_opts["ep_collectives"] = self._collectives
+                changed = True
+            if deployment.a2a_backend is not None and "a2a_backend" not in build_opts:
+                build_opts["a2a_backend"] = deployment.a2a_backend
+                changed = True
+            if changed:
                 build_ctx = replace(build_ctx, options=build_opts)
             routers = _build_routers_for_pipeline(pipeline, build_ctx)
         else:
