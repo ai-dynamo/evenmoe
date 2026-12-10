@@ -71,6 +71,11 @@ def to_placement_request(
     reads it (as ``policy.metadata["rank"]``: its placement kernel solves
     once per rank rather than once globally, and rejects an out-of-range
     value).  Every other EvenMoE policy ignores it, so it is safe to leave unset.
+
+    For ``ultraep``, ``num_nodes`` also sets ``policy.metadata["num_nvl_ranks"]``
+    to ``num_ranks // num_nodes``, the same locality domain the SGLang adapter
+    derives from ``nnodes``: the solve keeps each NVLink domain's replicas
+    within that domain, and without it the whole EP group is treated as one.
     """
 
     if num_ranks <= 0:
@@ -88,6 +93,13 @@ def to_placement_request(
     policy_metadata: dict[str, Any] = {}
     if ep_rank is not None:
         policy_metadata["rank"] = ep_rank
+    if algorithm == "ultraep":
+        if num_nodes <= 0 or num_ranks % num_nodes != 0:
+            raise ValueError(
+                "UltraEP requires the EP group to be evenly distributed across nodes "
+                f"(got num_ranks={num_ranks}, num_nodes={num_nodes})."
+            )
+        policy_metadata["num_nvl_ranks"] = num_ranks // num_nodes
 
     return PlacementRequest(
         stats=PlacementStats(logical_count=logical_count),

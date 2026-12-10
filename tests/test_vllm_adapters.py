@@ -72,6 +72,82 @@ def test_l1_request_carries_caller_rank_for_ultraep():
 
 
 @pytest.mark.unit
+@pytest.mark.parametrize("num_nodes,num_nvl_ranks", [(1, 4), (2, 2), (4, 1)])
+def test_l1_request_scopes_ultraep_to_one_node(num_nodes, num_nvl_ranks):
+    # UltraEP solves each NVLink domain on its own. The SGLang adapter sizes
+    # that domain as ep_size // nnodes; vLLM has to describe it the same way,
+    # or a multi-node group is solved as one domain spanning every node.
+    request = to_placement_request(
+        torch.ones(4, 1, 8),
+        num_replicas=12,
+        num_ranks=4,
+        num_groups=1,
+        num_nodes=num_nodes,
+        algorithm="ultraep",
+        ep_rank=0,
+    )
+    assert request.policy.metadata["num_nvl_ranks"] == num_nvl_ranks
+
+
+@pytest.mark.unit
+def test_l1_request_reaches_the_ultraep_solve_with_the_node_domain():
+    from evenmoe.kernels.ultraep.config import UltraEPPlacementTuning
+    from evenmoe.policies.l1.ultraep import UltraEPPlacementPolicy
+
+    class _Recorder:
+        def solve(self, **kwargs):
+            self.num_nvl_ranks = kwargs["num_nvl_ranks"]
+            kwargs["physical_to_logical_map"].fill_(-1)
+
+    request = to_placement_request(
+        torch.ones(4, 1, 8),
+        num_replicas=12,
+        num_ranks=4,
+        num_groups=1,
+        num_nodes=2,
+        algorithm="ultraep",
+        ep_rank=1,
+    )
+    backend = _Recorder()
+    tuning = UltraEPPlacementTuning(
+        balance_threshold=1.0,
+        locality_aware=True,
+        min_tokens_per_replica=1024,
+        allow_zero_master_quota=False,
+        oracle_eps=0.01,
+        kernel_stage=1,
+    )
+    UltraEPPlacementPolicy(backend=backend, tuning=tuning).plan(request)
+    assert backend.num_nvl_ranks == 2
+
+
+@pytest.mark.unit
+def test_l1_request_rejects_ultraep_split_unevenly_across_nodes():
+    with pytest.raises(ValueError, match="evenly distributed across nodes"):
+        to_placement_request(
+            torch.ones(6, 1, 6),
+            num_replicas=12,
+            num_ranks=6,
+            num_groups=1,
+            num_nodes=4,
+            algorithm="ultraep",
+        )
+
+
+@pytest.mark.unit
+def test_l1_request_leaves_other_policies_without_a_domain():
+    request = to_placement_request(
+        torch.ones(1, 8),
+        num_replicas=12,
+        num_ranks=4,
+        num_groups=1,
+        num_nodes=2,
+        algorithm="deepseek_hierarchical",
+    )
+    assert "num_nvl_ranks" not in request.policy.metadata
+
+
+@pytest.mark.unit
 def test_l1_request_omits_rank_metadata_when_not_given():
     request = to_placement_request(
         torch.tensor([[1.0, 1.0, 1.0, 1.0]]),
