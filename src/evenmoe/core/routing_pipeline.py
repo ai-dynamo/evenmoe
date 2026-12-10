@@ -8,6 +8,11 @@ from __future__ import annotations
 from collections.abc import Sequence
 from dataclasses import dataclass, field, replace
 
+from evenmoe.core.auto import (
+    AUTO_ALGORITHM,
+    default_auto_placement_policy,
+    resolve_auto_policy,
+)
 from evenmoe.core.policy import (
     ExpertDeploymentConfig,
     InputTransformSpec,
@@ -35,6 +40,8 @@ class RoutingPipeline:
 
     steps: tuple[_RoutingStep, ...] = ()
     input_transform: InputTransformSpec | None = None
+    is_auto: bool = False
+    default_placement: str | None = None
     capabilities: RoutingCapabilities = field(init=False)
 
     def __post_init__(self) -> None:
@@ -57,10 +64,21 @@ class RoutingPipeline:
             raise ValueError("Routing policies require incompatible L1 placement policies.")
 
         object.__setattr__(self, "steps", steps)
-        object.__setattr__(self, "capabilities", _merge_capabilities(steps))
+        capabilities = _merge_capabilities(steps)
+        if self.is_auto:
+            capabilities = replace(
+                capabilities,
+                requires_post_topk_routing=True,
+                requires_rank_dispatch_map=True,
+                prefers_shared_expert_routing=True,
+                dispatch_fixed_by_placement=False,
+            )
+        object.__setattr__(self, "capabilities", capabilities)
 
     @property
     def name(self) -> str:
+        if self.is_auto:
+            return AUTO_ALGORITHM
         parts = [self.input_transform.name] if self.input_transform else []
         parts += [
             step.spec.name
@@ -109,7 +127,27 @@ class RoutingPipeline:
             None,
         )
 
+    @property
+    def default_placement_policy(self) -> str | None:
+        """L1 policy required by a coupled pipeline, or recommended by ``auto``."""
+
+        return self.placement_policy or self.default_placement
+
+    def resolve_for_deployment(
+        self,
+        deployment: ExpertDeploymentConfig,
+        *,
+        registry: PolicyRegistry | None = None,
+    ) -> RoutingPipeline:
+        """Resolve an ``auto`` pipeline for a concrete deployment; no-op otherwise."""
+
+        if not self.is_auto:
+            return self
+        return resolve_auto_policy(deployment, registry=registry).routing_pipeline
+
     def is_applicable(self, deployment: ExpertDeploymentConfig) -> str | None:
+        if self.is_auto:
+            return self.resolve_for_deployment(deployment).is_applicable(deployment)
         for step in self.steps:
             reason = step.spec.is_applicable(deployment)
             if reason is not None:
@@ -134,8 +172,11 @@ class RoutingPipeline:
         value: RoutingPipeline | str | Sequence[RoutingPolicyConfig | str] | None,
         *,
         registry: PolicyRegistry | None = None,
+        deployment: ExpertDeploymentConfig | None = None,
     ) -> RoutingPipeline:
         if isinstance(value, cls):
+            if value.is_auto and deployment is not None:
+                return value.resolve_for_deployment(deployment, registry=registry)
             return value
         if registry is None:
             from evenmoe.policies.registry import builtin_registry
@@ -156,6 +197,31 @@ class RoutingPipeline:
             raise TypeError(
                 "Routing configuration must be a string, a sequence of policy configs, "
                 f"or a RoutingPipeline; got {type(value).__name__}."
+            )
+
+        if any(config.name.strip().lower() == AUTO_ALGORITHM for config in configs):
+            if len(configs) > 1 or any(
+                config.enabled_stages is not None or config.metadata for config in configs
+            ):
+                raise ValueError(
+                    "Routing algorithm 'auto' selects the full L1+L2 pipeline "
+                    "automatically and cannot be combined with other policies or options."
+                )
+            if deployment is not None:
+                return resolve_auto_policy(deployment, registry=registry).routing_pipeline
+            default_name = (
+                "dynamic"
+                if "dynamic" in registry.physical_routers
+                else registry.default_physical_router
+            )
+            if default_name is None or default_name not in registry.physical_routers:
+                raise ValueError("The policy registry has no physical router for 'auto'.")
+            default_spec = registry.physical_routers[default_name]
+            default_config = RoutingPolicyConfig(name=default_spec.name)
+            return cls(
+                steps=(_RoutingStep(default_spec.resolve(default_config), default_config, implicit=True),),
+                is_auto=True,
+                default_placement=default_auto_placement_policy(registry),
             )
 
         transform: InputTransformSpec | None = None

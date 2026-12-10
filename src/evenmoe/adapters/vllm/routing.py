@@ -6,7 +6,7 @@ from __future__ import annotations
 from collections.abc import Sequence
 from typing import TYPE_CHECKING
 
-from evenmoe.core.policy import A2A_DEEPEP
+from evenmoe.core.policy import A2A_DEEPEP, ExpertDeploymentConfig
 from evenmoe.core.types import (
     PlacementSnapshot,
     RoutingDecision,
@@ -353,6 +353,36 @@ def a2a_backend_from_vllm(name: str | None) -> str | None:
     if name is None:
         return None
     return _VLLM_A2A_BACKENDS.get(name)
+
+
+def to_deployment_config(
+    *,
+    num_redundant_experts: int = 0,
+    routes_shared_expert: bool = False,
+    carries_placement_metadata: bool = True,
+    ep_size: int | None = None,
+    num_logical_experts: int | None = None,
+    all2all_backend: str | None = None,
+    supports_committed_placement: bool = False,
+) -> ExpertDeploymentConfig:
+    """Translate vLLM deployment facts for ``is_applicable`` and unified ``auto``.
+
+    vLLM does not yet thread committed placements into L1 planning, so
+    ``supports_committed_placement`` defaults to ``False`` (unified ``auto``
+    selects standard EPLB L1 instead of ``adaptive``).
+    """
+
+    mapped = a2a_backend_from_vllm(all2all_backend) if all2all_backend is not None else None
+    a2a_backend = mapped if mapped is not None else all2all_backend
+    return ExpertDeploymentConfig(
+        num_redundant_experts=num_redundant_experts,
+        routes_shared_expert=routes_shared_expert,
+        carries_placement_metadata=carries_placement_metadata,
+        ep_size=ep_size,
+        num_logical_experts=num_logical_experts,
+        a2a_backend=a2a_backend,
+        supports_committed_placement=supports_committed_placement,
+    )
 
 
 def stage_from_vllm(name: str | None) -> RoutingStage | None:

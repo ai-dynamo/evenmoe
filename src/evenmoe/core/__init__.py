@@ -3,6 +3,7 @@
 
 """Framework-neutral contracts and the unified orchestrator."""
 
+from evenmoe.core.auto import AutoPolicySelection, resolve_auto_policy
 from evenmoe.core.l1 import PlacementPlanner
 from evenmoe.core.l2 import RoutingLoadHistoryProvider, TokenRouter
 from evenmoe.core.orchestrator import MoELoadBalancer
@@ -23,6 +24,7 @@ from evenmoe.core.types import (
 )
 
 __all__ = [
+    "AutoPolicySelection",
     "MoELoadBalancer",
     "PlacementPlan",
     "PlacementPlanner",
@@ -40,4 +42,5 @@ __all__ = [
     "RoutingStage",
     "TensorLike",
     "TokenRouter",
+    "resolve_auto_policy",
 ]

@@ -1015,3 +1015,290 @@ def test_covariance_path_end_to_end_multi_node_hierarchical_and_cost_gate():
     assert moved_plan.metadata["sample_imbalance_after"][0] < (
         moved_plan.metadata["sample_imbalance_before"][0] - 0.1
     )
+
+
+def test_fast_path_cov_upgrade_pools_previous_and_current_window_samples():
+    """Fast-path cov_pack upgrade pools both confirmed drifted windows."""
+    _, committed, _ = recorded_and_drifted()
+    # Two drifted windows with S=8 samples each (cov_min_samples=8):
+    # experts 0..3 are hot on rank 0 in committed (creating drift > 1.1), and
+    # pairs (0, 1) and (2, 3) co-activate on alternating steps so cov_pack
+    # separates them while mean-only EPLB does not.
+    win1 = torch.full((8, LAYERS, LOGICAL), 100.0)
+    win2 = torch.full((8, LAYERS, LOGICAL), 100.0)
+    for win in (win1, win2):
+        for s in range(8):
+            if s % 2 == 0:
+                win[s, 0, 0:2] = 900.0
+                win[s, 0, 2:4] = 300.0
+            else:
+                win[s, 0, 0:2] = 300.0
+                win[s, 0, 2:4] = 900.0
+    planner = planner_for_tests(cov_min_samples=8, **GATE_OFF)
+    plans = run_checks(planner, committed, [win1, win2])
+    assert 0 in plans[1].metadata["fast_layers"]
+    pooled = torch.cat([win1, win2], dim=0)
+    norm_pooled = (pooled / pooled.sum(-1, keepdim=True).clamp_min(1.0)).transpose(0, 1)
+    expected = covariance_pack_layers(norm_pooled[0:1], PHYSICAL, EP)[0]
+    assert same_rank_groups(plans[1].physical_to_logical_map[0], expected)
+
+
+def test_physics_locality_pack_layers_skewed_and_uniform():
+    from evenmoe.kernels.ops.local_waterfill import build_local_waterfill_tables
+    from evenmoe.policies.l1.adaptive import physics_locality_pack_layers
+
+    # Skewed: EP=4, E=16, P=20 (r=4 -> k_full_max=1, leftover=1 slot filled via same-GPU dup!)
+    gen = torch.Generator().manual_seed(7)
+    x = torch.randint(40, 80, (2, 40, 16), generator=gen).double()
+    x[:, :, 0] *= 15.0  # super-hot expert 0 (> 30% share -> k=4 local cache)
+    p2l = physics_locality_pack_layers(x, num_physical=20, ep_size=4)
+    assert p2l.shape == (2, 20)
+    for layer in range(2):
+        # Expert 0 must be on every rank
+        for g in range(4):
+            assert 0 in p2l[layer, g * 5 : (g + 1) * 5].tolist()
+        # Every expert must map 1-to-1 via LUT with local_affinity=1.0 on EVERY rank!
+        for r in range(4):
+            tables = build_local_waterfill_tables(
+                p2l[layer], num_logical=16, num_ranks=4, my_rank=r, local_affinity=1.0
+            )
+            assert tables.all_single_rank_target is True
+            assert int(tables.rank_lut[0].item()) // 5 == r
+
+    # Uniform traffic: adaptive k_full search must select k_full = 0 (pure k=1
+    # concentration with same-GPU duplicate coalescing, no full-rank lock-in).
+    u = torch.full((1, 16, 16), 100.0, dtype=torch.float64)
+    p2l_u = physics_locality_pack_layers(u, num_physical=20, ep_size=4)
+    assert p2l_u.shape == (1, 20)
+    assert set(p2l_u[0].tolist()) == set(range(16))
+    for r in range(4):
+        tables = build_local_waterfill_tables(
+            p2l_u[0], num_logical=16, num_ranks=4, my_rank=r, local_affinity=1.0
+        )
+        assert tables.all_single_rank_target is True
+        assert tables.has_replicated is False
+
+    # Moderately skewed layer (top expert clears min_hot_ratio=2.0 at 2.4x mean,
+    # yet fits cleanly on 1 GPU without creating a tile straggler):
+    # adaptive k_full search selects k_full = 0 to avoid extra active-slot weight loads.
+    m = torch.full((1, 32, 32), 180.0, dtype=torch.float64)
+    m[:, :, 0] = 440.0
+    m[:, :, 1:4] = 90.0
+    p2l_m = physics_locality_pack_layers(m, num_physical=36, ep_size=4)
+    assert set(p2l_m[0].tolist()) == set(range(32))
+    assert sum(1 for g in range(4) if 0 in p2l_m[0, g * 9 : (g + 1) * 9].tolist()) == 1
+
+
+def test_adaptive_megamoe_startup_and_online_migration():
+    from evenmoe.core.policy import A2A_MEGAMOE
+    from evenmoe.policies.l1.adaptive import _full_rank_expert_mask
+
+    # EP=4, E=16, P=20 (r=4 -> k_full_max=1)
+    gen = torch.Generator().manual_seed(11)
+    counts = torch.randint(40, 60, (16, 2, 16), generator=gen).double()
+    counts[:, :, 0] *= 18.0  # ~40% of tokens on expert 0
+
+    topo = PlacementTopology(
+        num_physical_experts=20, num_local_physical_experts=5, num_groups=1, num_nodes=1
+    )
+    planner = AdaptivePlacementPlanner(
+        min_rows_per_slot=0.0, cov_min_samples=8, recent_checks=2, **GATE_OFF
+    )
+    # 1. Startup (current=None) under MegaMoE produces physics_locality layout directly.
+    startup = planner.plan(
+        PlacementRequest(
+            stats=PlacementStats(logical_count=counts),
+            topology=topo,
+            policy=PlacementPolicyConfig(name="adaptive", metadata={"a2a_backend": A2A_MEGAMOE}),
+        )
+    )
+    assert startup.metadata.get("physics_locality") is True
+    assert bool(_full_rank_expert_mask(startup.physical_to_logical_map, 16, 4)[:, 0].all())
+
+    # 2. Online starting from a balanced fractional placement without k=4 full-rank caches
+    #    must detect the >8% local-hit gain and migrate online to full-rank local caches.
+    #    Make expert 0 dominant (>45% share) so k=4 full-rank cache strictly minimizes
+    #    peak GPU composite cost on both layers.
+    counts_bal = torch.randint(40, 60, (16, 2, 16), generator=gen).double()
+    counts_bal[:, :, 0] *= 18.0  # >45% share -> requires k=4 full-rank cache
+    counts_bal[:, :, 1] *= 2.0
+    p_frac = torch.tensor(
+        [
+            [0, 2, 3, 4, 5, 0, 6, 7, 8, 9, 1, 10, 11, 12, 13, 1, 14, 15, 2, 3],
+            [0, 2, 3, 4, 5, 0, 6, 7, 8, 9, 1, 10, 11, 12, 13, 1, 14, 15, 2, 3],
+        ],
+        dtype=torch.int64,
+    )
+    planner_online = AdaptivePlacementPlanner(
+        min_rows_per_slot=0.0, cov_min_samples=8, recent_checks=2, **GATE_OFF
+    )
+    cur = snapshots(p_frac)
+    migrated = None
+    for _ in range(5):
+        plan = planner_online.plan(
+            PlacementRequest(
+                stats=PlacementStats(logical_count=counts_bal[:6]),
+                topology=topo,
+                policy=PlacementPolicyConfig(
+                    name="adaptive", metadata={"a2a_backend": A2A_MEGAMOE}
+                ),
+                current=cur,
+            )
+        )
+        if plan.metadata["replanned_layers"]:
+            migrated = plan
+            cur = snapshots(plan.physical_to_logical_map)
+            break
+    assert migrated is not None
+    assert migrated.metadata["replanned_layers"] == (0, 1)
+    assert bool(_full_rank_expert_mask(migrated.physical_to_logical_map, 16, 4)[:, 0].all())
+
+    # 3. Once migrated onto the physics layout, steady-state traffic causes 0 slot moves!
+    for _ in range(5):
+        steady = planner_online.plan(
+            PlacementRequest(
+                stats=PlacementStats(logical_count=counts_bal[:6]),
+                topology=topo,
+                policy=PlacementPolicyConfig(
+                    name="adaptive", metadata={"a2a_backend": A2A_MEGAMOE}
+                ),
+                current=cur,
+            )
+        )
+        assert steady.metadata["moved_slots"] == 0
+
+
+def test_fast_path_no_thrash_on_physics_locality_kfull0_layer():
+    """A k_full=0 physics layout whose mean imbalance barely exceeds drift_threshold
+    must not repeatedly trigger fast-path slot moves when physics_locality returns
+    another k_full=0 layout with no actual imbalance reduction."""
+    from evenmoe.core.policy import A2A_MEGAMOE
+
+    topo = PlacementTopology(
+        num_physical_experts=20, num_local_physical_experts=5, num_groups=1, num_nodes=1
+    )
+    # 16 experts on EP=4; expert 0 is hot enough that a k_full=0 layout has mean rank
+    # imbalance > drift_threshold=1.10 while still winning peak composite cost over k_full=1.
+    counts = torch.full((8, 1, 16), 180.0, dtype=torch.float64)
+    counts[:, :, 0] = 430.0
+    counts[:, :, 1] = 260.0
+
+    planner = AdaptivePlacementPlanner(min_rows_per_slot=0.0, **GATE_OFF)
+    startup = planner.plan(
+        PlacementRequest(
+            stats=PlacementStats(logical_count=counts),
+            topology=topo,
+            policy=PlacementPolicyConfig(name="adaptive", metadata={"a2a_backend": A2A_MEGAMOE}),
+        )
+    )
+    cur = snapshots(startup.physical_to_logical_map)
+    for _ in range(5):
+        step = planner.plan(
+            PlacementRequest(
+                stats=PlacementStats(logical_count=counts),
+                topology=topo,
+                policy=PlacementPolicyConfig(
+                    name="adaptive", metadata={"a2a_backend": A2A_MEGAMOE}
+                ),
+                current=cur,
+            )
+        )
+        assert step.metadata["moved_slots"] == 0
+
+
+def test_cov_upgrade_respects_required_mean_gain():
+    """Covariance upgrade on a fast/slow proposal must never replace a proposal
+    with a plan whose actual mean-imbalance gain falls below required gain."""
+    from evenmoe.core.policy import A2A_MEGAMOE
+
+    topo = PlacementTopology(
+        num_physical_experts=20, num_local_physical_experts=5, num_groups=1, num_nodes=1
+    )
+    gen = torch.Generator().manual_seed(17)
+    # Build two correlated windows where committed is mildly above drift_threshold
+    # on a physics-locality layout; steady-state windows must not thrash through
+    # _apply_cov_upgrade either.
+    base = torch.full((12, 1, 16), 160.0, dtype=torch.float64)
+    noise = torch.randint(-15, 16, (12, 1, 16), generator=gen).double()
+    counts = (base + noise).clamp_min(10.0)
+    counts[:, :, 0] = 440.0
+    counts[:, :, 1] = 270.0
+
+    planner = AdaptivePlacementPlanner(min_rows_per_slot=0.0, cov_min_samples=8, **GATE_OFF)
+    startup = planner.plan(
+        PlacementRequest(
+            stats=PlacementStats(logical_count=counts),
+            topology=topo,
+            policy=PlacementPolicyConfig(name="adaptive", metadata={"a2a_backend": A2A_MEGAMOE}),
+        )
+    )
+    cur = snapshots(startup.physical_to_logical_map)
+    for _ in range(6):
+        step = planner.plan(
+            PlacementRequest(
+                stats=PlacementStats(logical_count=counts),
+                topology=topo,
+                policy=PlacementPolicyConfig(
+                    name="adaptive", metadata={"a2a_backend": A2A_MEGAMOE}
+                ),
+                current=cur,
+            )
+        )
+        assert step.metadata["moved_slots"] == 0
+
+
+def test_adaptive_rejects_non_finite_tunables():
+    for kwargs in (
+        {"threshold": float("nan")},
+        {"min_gain": float("inf")},
+        {"cov_shrinkage": float("nan")},
+        {"update_cost_rows": float("inf")},
+    ):
+        planner = AdaptivePlacementPlanner(**kwargs)
+        with pytest.raises(ValueError, match="finite"):
+            planner.tunables()
+
+
+def test_adaptive_retains_multiple_windows_when_buffer_exceeds_cov_max_samples():
+    """Large recorder buffers (e.g. 250 steps > cov_max_samples=128) must retain
+    stratified samples across >= 2 windows instead of evicting prior windows."""
+    from evenmoe.core.policy import A2A_MEGAMOE
+
+    topo = PlacementTopology(
+        num_physical_experts=20, num_local_physical_experts=5, num_groups=1, num_nodes=1
+    )
+    gen = torch.Generator().manual_seed(23)
+    # Fractional-replica committed layout (experts 0..3 each replicated 2x on 2 GPUs).
+    committed_p2l = torch.tensor(
+        [[0, 1, 4, 5, 6, 0, 2, 7, 8, 9, 1, 3, 10, 11, 12, 2, 3, 13, 14, 15]],
+        dtype=torch.int64,
+    )
+    cur = snapshots(committed_p2l)
+    planner = AdaptivePlacementPlanner(
+        min_rows_per_slot=0.0,
+        recent_checks=2,
+        cov_min_samples=8,
+        cov_max_samples=32,
+        **GATE_OFF,
+    )
+    moved_total = 0
+    for _ in range(3):
+        # 80 samples per window >> cov_max_samples=32!
+        win = torch.randint(40, 70, (80, 1, 16), generator=gen).double()
+        win[:, :, 0] *= 15.0  # dominant straggler (> 1/4 share)
+        plan = planner.plan(
+            PlacementRequest(
+                stats=PlacementStats(logical_count=win),
+                topology=topo,
+                policy=PlacementPolicyConfig(
+                    name="adaptive", metadata={"a2a_backend": A2A_MEGAMOE}
+                ),
+                current=cur,
+            )
+        )
+        moved_total += plan.metadata["moved_slots"]
+        cur = snapshots(plan.physical_to_logical_map)
+    # Verify multiple distinct windows were retained and fractional layout migrated.
+    retained_wids = {wid for _, wid, _, _ in planner._samples}
+    assert len(retained_wids) >= 2
+    assert moved_total > 0

@@ -83,25 +83,54 @@ class _SGLangCollectives:
 def to_deployment_config(
     context: RuntimeContext, *, routes_shared_expert: bool
 ) -> ExpertDeploymentConfig:
-    """What SGLang knows about the deployment, for ``RoutingPipeline.is_applicable``.
+    """What SGLang knows about the deployment, for ``is_applicable`` and ``auto``.
 
     ``routes_shared_expert`` is SGLang's shared-expert fusion decision, which
     the context does not hold. Placement metadata is carried: this adapter
-    threads ``PlacementPlan.metadata`` into the committed snapshot. The EP size
-    and expert count let a policy such as ``ultraep`` report its layout
-    preconditions while SGLang reads its configuration.
+    threads ``PlacementPlan.metadata`` into the committed snapshot. The EP size,
+    expert count, and A2A backend let policies validate preconditions and let
+    unified ``auto`` choose concrete L1 and L2 policies.
     """
 
+    moe = context.config_bag("exec").moe
     model_info = context.resources.mlb_model_info
+    raw_a2a = getattr(moe, "moe_a2a_backend", None)
+    a2a_backend = a2a_backend_from_sglang(raw_a2a) if raw_a2a is not None else None
+    if raw_a2a is not None and a2a_backend is None:
+        # Preserve unrecognized backend names (for example ``"none"`` or
+        # ``"deepep_v2"``) so auto knows the backend is not DeepEP/MegaMoE.
+        a2a_backend = raw_a2a
+    concurrent = bool(
+        getattr(moe, "enable_two_batch_overlap", False)
+        or getattr(moe, "enable_single_batch_overlap", False)
+    )
     return ExpertDeploymentConfig(
-        num_redundant_experts=context.config_bag("exec").moe.ep_num_redundant_experts,
+        num_redundant_experts=moe.ep_num_redundant_experts,
         routes_shared_expert=routes_shared_expert,
         carries_placement_metadata=True,
         ep_size=context.parallel.ep_size,
         num_logical_experts=(
             None if model_info is None else int(model_info["num_logical_experts"])
         ),
+        a2a_backend=a2a_backend,
+        supports_committed_placement=True,
+        supports_concurrent_microbatches=concurrent,
     )
+
+
+def configure_load_balancer_for_deployment(
+    mlb,
+    context: RuntimeContext,
+    *,
+    routes_shared_expert: bool,
+):
+    """Resolve unified ``auto`` (or validate an explicit pipeline) at model load."""
+
+    deployment = to_deployment_config(
+        context, routes_shared_expert=routes_shared_expert
+    )
+    mlb.configure_for_deployment(deployment)
+    return mlb.routing_pipeline
 
 
 def to_load_balancer_kwargs(context: RuntimeContext) -> dict:
@@ -109,11 +138,22 @@ def to_load_balancer_kwargs(context: RuntimeContext) -> dict:
 
     ``placement_policy`` is the L1 policy SGLang runs, the same one
     :func:`to_placement_request` names, so the balancer's default L1 matches it.
+    For unified ``auto``, leaving ``--eplb-algorithm`` at its default
+    (``"auto"``) hands L1 selection to ``auto`` (defaulting to ``adaptive``).
     """
+    from evenmoe.core.routing_pipeline import RoutingPipeline
+
     layout = placement_adapter._expert_layout(context)
+    moe = context.config_bag("exec").moe
+    algorithm = moe.moe_load_balancer_algorithm
+    pipeline = RoutingPipeline.from_value(algorithm)
+    if pipeline.is_auto and moe.eplb_algorithm in (None, "auto"):
+        placement_policy = None
+    else:
+        placement_policy = placement_adapter._placement_policy_name(context)
     return {
-        "algorithm": context.config_bag("exec").moe.moe_load_balancer_algorithm,
-        "placement_policy": placement_adapter._placement_policy_name(context),
+        "algorithm": algorithm,
+        "placement_policy": placement_policy,
         "ep_size": layout["ep_size"],
         "source_rank": context.parallel.moe_ep_rank,
         "experts_per_rank": layout["num_local_physical_experts"],

@@ -3,6 +3,7 @@
 
 """Framework-decoupled MoE load-balancing policies and adapters."""
 
+from evenmoe.core.auto import AutoPolicySelection, resolve_auto_policy
 from evenmoe.core.l1 import PlacementPlanner
 from evenmoe.core.l2 import (
     RoutingCollectives,
@@ -41,6 +42,7 @@ from evenmoe.kernels.lplb import LPLBKernels
 __all__ = [
     "A2A_DEEPEP",
     "A2A_MEGAMOE",
+    "AutoPolicySelection",
     "ExpertDeploymentConfig",
     "InputTransformSpec",
     "LPLBKernels",
@@ -67,4 +69,5 @@ __all__ = [
     "RoutingStage",
     "TensorLike",
     "TokenRouter",
+    "resolve_auto_policy",
 ]

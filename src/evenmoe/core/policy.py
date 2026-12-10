@@ -52,6 +52,17 @@ class ExpertDeploymentConfig:
     num_logical_experts: int | None = None
     """Routed logical experts per layer, when the framework knows it. Checks
     that need it are skipped while it is None."""
+    a2a_backend: str | None = None
+    """A2A dispatch backend (EvenMoE name such as ``A2A_DEEPEP``, or a raw
+    framework backend name when none maps). ``None`` means unspecified."""
+    supports_committed_placement: bool = True
+    """Whether the framework supplies committed placements to L1 planners
+    (``PlacementRequest.current``). True on SGLang; False on vLLM until its
+    adapter passes committed placements."""
+    supports_concurrent_microbatches: bool = False
+    """Whether the runtime overlaps microbatches (e.g. SGLang SBO/TBO)."""
+    cuda_graph_enabled: bool = True
+    """Whether CUDA graphs are enabled for any execution phase."""
 
 
 @dataclass(frozen=True)
@@ -68,6 +79,10 @@ class RoutingCapabilities:
     requires_placement_state: bool = False
     requires_rank_dispatch_map: bool = False
     routes_shared_expert: bool = False
+    prefers_shared_expert_routing: bool = False
+    """Soft preference set by unified ``auto`` before deployment resolution:
+    the framework should enable shared-expert fusion when the model and A2A
+    backend support it, without failing when the model has no shared expert."""
     supported_a2a_backends: tuple[str, ...] | None = None
     """Allowed dispatch backends by EvenMoE name (``A2A_DEEPEP``, ...), in
     fallback preference order. None adds no backend restriction; a non-empty

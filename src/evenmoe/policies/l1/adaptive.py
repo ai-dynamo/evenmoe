@@ -120,6 +120,7 @@ import torch
 from torch import Tensor
 
 from evenmoe.core.l1 import PlacementPlanner
+from evenmoe.core.policy import A2A_MEGAMOE
 from evenmoe.core.types import (
     PlacementPlan,
     PlacementPolicyConfig,
@@ -387,6 +388,376 @@ def covariance_pack_layers(
     return rank_packed.view(batch, num_physical)
 
 
+def _full_rank_expert_mask(p2l: Tensor, num_logical: int, ep_size: int) -> Tensor:
+    """Boolean mask ``[layers, logical]`` of experts present on every EP rank."""
+
+    p2l_i = p2l.to("cpu", torch.int64)
+    num_layers, num_physical = p2l_i.shape
+    local = num_physical // ep_size
+    by_rank = p2l_i.view(num_layers, ep_size, local)
+    present = torch.zeros((num_layers, ep_size, num_logical), dtype=torch.bool)
+    present.scatter_(2, by_rank.clamp(0, num_logical - 1), True)
+    return present.all(dim=1)
+
+
+def _full_rank_local_hit_rate(p2l: Tensor, samples: Tensor, ep_size: int) -> Tensor:
+    """Expected local-hit token fraction from full-rank ``k=EP`` cached experts, ``[layers]``."""
+
+    num_logical = samples.shape[2]
+    full_mask = _full_rank_expert_mask(p2l, num_logical, ep_size).to(samples.dtype)
+    mean_share = samples.to("cpu", torch.float64).mean(dim=1)
+    mean_share = mean_share / mean_share.sum(dim=-1, keepdim=True).clamp_min(1e-12)
+    return ((ep_size - 1.0) / float(ep_size)) * (mean_share * full_mask.to(torch.float64)).sum(dim=-1)
+
+
+def _has_fractional_replicas(p2l: Tensor, num_logical: int, ep_size: int) -> Tensor:
+    """Boolean mask ``[layers]`` of layers containing any fractional ``1 < k < ep_size`` expert."""
+
+    p2l_i = p2l.to("cpu", torch.int64)
+    num_layers, num_physical = p2l_i.shape
+    local = num_physical // ep_size
+    by_rank = p2l_i.view(num_layers, ep_size, local)
+    present = torch.zeros((num_layers, ep_size, num_logical), dtype=torch.bool)
+    present.scatter_(2, by_rank.clamp(0, num_logical - 1), True)
+    k_uniq = present.sum(dim=1)  # [layers, logical]
+    return ((k_uniq > 1) & (k_uniq < ep_size)).any(dim=1)
+
+
+def _physics_peak_cost(
+    p2l: Tensor,
+    samples: Tensor,
+    ep_size: int,
+    *,
+    alpha_exp: float = 0.50,
+    beta_tok_scale: float = 0.50,
+    target_rows_per_step: Tensor | None = None,
+) -> Tensor:
+    """Expected peak-GPU composite hardware cost ``[layers]`` under ``p2l`` on ``samples``."""
+
+    p2l_i = p2l.to("cpu", torch.int64)
+    x_all = samples.to("cpu", torch.float64)
+    num_layers, _, num_logical = x_all.shape
+    num_physical = p2l_i.shape[1]
+    local = num_physical // ep_size
+    costs = torch.zeros(num_layers, dtype=torch.float64)
+
+    for layer in range(num_layers):
+        raw = x_all[layer]  # [S, E]
+        rs = raw.sum(dim=-1)
+        nz = rs > 0.0
+        if not bool(nz.any()):
+            continue
+        sub = raw[nz]
+        sub_rs = rs[nz]
+        if target_rows_per_step is not None and float(target_rows_per_step[layer].item()) > 0.0:
+            t_med = float(target_rows_per_step[layer].item())
+        else:
+            t_med = float(sub_rs.median().item())
+        if t_med <= 2.0:
+            target_tot = float(num_physical) * 64.0
+            bm = 64.0
+        else:
+            target_tot = t_med
+            bm = 240.0 if (t_med / float(num_physical)) >= 400.0 else 64.0
+        x = sub * (target_tot / sub_rs.clamp_min(1e-12).unsqueeze(-1))
+        beta_tok = beta_tok_scale / bm
+
+        by_g = p2l_i[layer].view(ep_size, local)
+        mult = torch.zeros((ep_size, num_logical), dtype=torch.float64)
+        ones = torch.ones_like(by_g, dtype=torch.float64)
+        mult.scatter_add_(1, by_g.clamp(0, num_logical - 1), ones)
+        present = mult > 0.0
+        # Full-rank k=ep_size experts route 100% locally under local_affinity=1.0
+        # (exact 1/ep_size share per GPU); other experts split by slot multiplicity.
+        full_mask = present.all(dim=0)
+        tot_m = mult.sum(dim=0).clamp_min(1.0)
+        share = mult / tot_m.unsqueeze(0)
+        if bool(full_mask.any()):
+            share[:, full_mask] = 1.0 / float(ep_size)
+
+        g_cost = torch.zeros((ep_size, x.shape[0]), dtype=torch.float64)
+        for g in range(ep_size):
+            nz_e = (share[g] > 0.0).nonzero().flatten()
+            if nz_e.numel() == 0:
+                continue
+            et = x[:, nz_e] * share[g, nz_e].unsqueeze(0)
+            g_cost[g] = (
+                torch.ceil(et / bm).sum(dim=1)
+                + alpha_exp * (et > 0.0).to(torch.float64).sum(dim=1)
+                + beta_tok * et.sum(dim=1)
+            )
+        costs[layer] = float(g_cost.max(dim=0).values.mean().item())
+    return costs
+
+
+def physics_locality_pack_layers(
+    samples: Tensor,
+    num_physical: int,
+    ep_size: int,
+    *,
+    num_nodes: int = 1,
+    shrinkage: float = 12.0,
+    alpha_exp: float = 0.50,
+    beta_tok_scale: float = 0.50,
+    gamma_a2a: float = 0.0,
+    n_2opt: int = 80,
+    min_hot_ratio: float = 2.0,
+    target_rows_per_step: Tensor | None = None,
+) -> Tensor:
+    """Hardware-physics co-designed L1 placement for fused-kernel single-node EP.
+
+    For single-node EP with ``num_redundant >= ep_size - 1`` (such as 8xB200
+    MegaMoE), fractional replicas (``1 < k < ep_size``) increase active experts
+    and partial GEMM tiles per GPU while disabling 1-to-1 LUT dispatch. Instead,
+    for each layer we search ``k_full in [k_full_lo, k_full_hi]`` (lower-bounded
+    by the pigeonhole single-GPU capacity bound ``mean_share > 1 / ep_size`` and
+    upper-bounded by ``num_redundant // (ep_size - 1)`` and experts clearing
+    ``min_hot_ratio / num_logical``) and choose the count minimizing shrunk
+    peak-GPU composite cost ``tiles(BM) + alpha_exp * active + beta * tokens``:
+
+    - Hardware cost is evaluated on raw per-step counts *before* James-Stein
+      shrinkage so zero-token sparsity and tile quantization are preserved.
+    - The top ``k_full`` straggler experts receive full-rank local caches
+      (``k = ep_size``, one replica per GPU -> 100% local dispatch under
+      ``local_affinity = 1.0``).
+    - Remaining experts stay concentrated (``k = 1``) and are packed across GPUs
+      by shrunk per-step composite cost refined via mean-prefiltered 2-opt swaps.
+    - Leftover remainder slots (``num_redundant - k_full * (ep_size - 1)``) hold
+      same-GPU duplicates of the coldest ``k = 1`` expert already assigned to
+      that GPU so L2 coalesces them to ``M_e = 0`` and every expert maps 1-to-1
+      via LUT.
+
+    Falls back to :func:`covariance_pack_layers` when ``num_nodes > 1`` or
+    ``num_redundant < ep_size - 1``.
+    """
+
+    x_all = samples.to("cpu", torch.float64)
+    num_layers, _num_samples, num_logical = x_all.shape
+    num_redundant = num_physical - num_logical
+    if num_redundant < 0:
+        raise ValueError(
+            f"physics_locality_pack_layers needs num_physical ({num_physical}) >= "
+            f"num_logical ({num_logical})."
+        )
+    if ep_size <= 1 or num_physical % ep_size != 0:
+        raise ValueError(
+            f"physics_locality_pack_layers needs ep_size > 1 dividing num_physical "
+            f"({num_physical}), got {ep_size}."
+        )
+    if num_nodes > 1 or num_redundant < ep_size - 1:
+        return covariance_pack_layers(
+            x_all, num_physical, ep_size, num_nodes=num_nodes, shrinkage=shrinkage
+        )
+
+    local_cap = num_physical // ep_size
+    k_full_max = min(num_logical, num_redundant // (ep_size - 1))
+    out = torch.empty((num_layers, num_physical), dtype=torch.int64)
+
+    for layer in range(num_layers):
+        raw = x_all[layer]  # [S, E]
+        rs = raw.sum(dim=-1)
+        nz_mask = rs > 0.0
+        if not bool(nz_mask.any()):
+            out[layer] = covariance_pack_layers(
+                raw.unsqueeze(0), num_physical, ep_size, num_nodes=1, shrinkage=shrinkage
+            )[0]
+            continue
+
+        # Prefer compute-bound prefill steps when plentiful so tiny tail/decode
+        # steps do not distort tile-quantization packing.
+        max_rs = float(rs.max().item())
+        heavy_mask = rs > 0.25 * max_rs
+        sub_raw = raw[heavy_mask] if int(heavy_mask.sum().item()) >= 30 else raw[nz_mask]
+        sub_rs = sub_raw.sum(dim=-1)
+
+        if target_rows_per_step is not None and float(target_rows_per_step[layer].item()) > 0.0:
+            t_med = float(target_rows_per_step[layer].item())
+        else:
+            t_med = float(sub_rs.median().item())
+        if t_med <= 2.0:
+            # Already normalized per-step shares without explicit row scale.
+            target_tot = float(num_physical) * 64.0
+            bm = 64.0
+        else:
+            target_tot = t_med
+            bm = 240.0 if (t_med / float(num_physical)) >= 400.0 else 64.0
+
+        x = sub_raw * (target_tot / sub_rs.clamp_min(1e-12).unsqueeze(-1))
+        s_cnt = x.shape[0]
+        mu = x.mean(dim=0)
+        mu_sum = float(mu.sum().item())
+        shares = mu / max(mu_sum, 1e-12)
+        order = torch.argsort(-mu, stable=True).tolist()
+
+        min_share = min_hot_ratio / float(num_logical)
+        k_full_hi = 0
+        for e in order[:k_full_max]:
+            if float(shares[e].item()) >= min_share:
+                k_full_hi += 1
+            else:
+                break
+
+        # Pigeonhole bursty-straggler single-GPU capacity lower bound: an expert
+        # whose mean + 1-sigma per-step share exceeds 1 / ep_size cannot fit on
+        # 1 GPU without repeatedly forcing rank imbalance > 1.0.
+        step_shares = x / x.sum(dim=-1, keepdim=True).clamp_min(1e-12)
+        std_shares = step_shares.std(dim=0, unbiased=False) if s_cnt >= 2 else torch.zeros_like(shares)
+        k_full_lo = 0
+        inv_ep = 1.0 / float(ep_size)
+        for e in order[:k_full_hi]:
+            if float((shares[e] + std_shares[e]).item()) > inv_ep:
+                k_full_lo += 1
+            else:
+                break
+
+        a_sh = math.sqrt(s_cnt / (s_cnt + shrinkage)) if shrinkage > 0.0 else 1.0
+        beta_tok = beta_tok_scale / bm
+        a2a_remote = gamma_a2a * ((ep_size - 1.0) / float(ep_size)) / bm
+
+        # Compute exact sparse/quantized per-step hardware cost BEFORE shrinkage
+        # so zero-token steps do not become phantom active experts or tiles.
+        e_tok_raw = x.transpose(0, 1).contiguous()  # [E, S]
+        raw_cost = (
+            torch.ceil(e_tok_raw / bm)
+            + alpha_exp * (e_tok_raw > 0.0).to(torch.float64)
+            + (beta_tok + a2a_remote) * e_tok_raw
+        )
+        mu_cost = raw_cost.mean(dim=1, keepdim=True)
+        e_cost = (mu_cost + a_sh * (raw_cost - mu_cost)).clamp_min(0.0)
+        e_mean = e_cost.mean(dim=1)
+
+        best_peak = float("inf")
+        best_g_slots: list[list[int]] | None = None
+        best_kfull_set: set[int] = set()
+
+        for cand_kf in range(k_full_lo, k_full_hi + 1):
+            kfull_list = order[:cand_kf]
+            kfull_set = set(kfull_list)
+            rest = [e for e in order if e not in kfull_set]
+
+            g_slots: list[list[int]] = [[] for _ in range(ep_size)]
+            g_cost = torch.zeros((ep_size, s_cnt), dtype=torch.float64)
+
+            for e in kfull_list:
+                et = e_tok_raw[e] / float(ep_size)
+                rc = (
+                    torch.ceil(et / bm)
+                    + alpha_exp * (et > 0.0).to(torch.float64)
+                    + beta_tok * et
+                )
+                mc = rc.mean()
+                ec = (mc + a_sh * (rc - mc)).clamp_min(0.0)
+                for g in range(ep_size):
+                    g_slots[g].append(e)
+                    g_cost[g] += ec
+
+            # Covariance-shrunk greedy packing of concentrated (k=1) experts.
+            for e in rest:
+                ec = e_cost[e]
+                dots = g_cost @ ec
+                for g in range(ep_size):
+                    if len(g_slots[g]) >= local_cap:
+                        dots[g] = float("inf")
+                best_g = int(torch.argmin(dots).item())
+                g_slots[best_g].append(e)
+                g_cost[best_g] += ec
+
+            # Mean-prefiltered 2-opt refinement minimizing peak composite cost
+            # between heaviest & lightest GPUs.
+            for _ in range(n_2opt):
+                mean_c = g_cost.mean(dim=1)
+                g_hi = int(torch.argmax(mean_c).item())
+                g_lo = int(torch.argmin(mean_c).item())
+                if g_hi == g_lo:
+                    break
+                gap = float((mean_c[g_hi] - mean_c[g_lo]).item())
+                if gap < 1e-4:
+                    break
+                hi_cands = [(idx, e) for idx, e in enumerate(g_slots[g_hi]) if e not in kfull_set]
+                lo_cands = [(idx, e) for idx, e in enumerate(g_slots[g_lo]) if e not in kfull_set]
+                if not hi_cands:
+                    break
+                old_mx = float(torch.maximum(g_cost[g_hi], g_cost[g_lo]).mean().item())
+                moved = False
+                if len(g_slots[g_lo]) < local_cap:
+                    hi_ids = torch.tensor([e for _, e in hi_cands], dtype=torch.int64)
+                    ci = e_cost[hi_ids]  # [N_hi, S]
+                    new_mxs = torch.maximum(
+                        g_cost[g_hi].unsqueeze(0) - ci,
+                        g_cost[g_lo].unsqueeze(0) + ci,
+                    ).mean(dim=1)
+                    best_k = int(torch.argmin(new_mxs).item())
+                    if float(new_mxs[best_k].item()) + 1e-4 < old_mx:
+                        idx_i, e_i = hi_cands[best_k]
+                        g_slots[g_hi].pop(idx_i)
+                        g_slots[g_lo].append(e_i)
+                        g_cost[g_hi] -= e_cost[e_i]
+                        g_cost[g_lo] += e_cost[e_i]
+                        moved = True
+                if moved:
+                    continue
+                if not lo_cands:
+                    break
+                hi_ids = torch.tensor([e for _, e in hi_cands], dtype=torch.int64)
+                lo_ids = torch.tensor([e for _, e in lo_cands], dtype=torch.int64)
+                dm = e_mean[hi_ids].unsqueeze(1) - e_mean[lo_ids].unsqueeze(0)  # [N_hi, N_lo]
+                score = (dm - 0.5 * gap).abs().masked_fill(
+                    (dm <= 0.0) | (dm >= gap), float("inf")
+                )
+                flat_s = score.view(-1)
+                k_top = min(16, int((flat_s < float("inf")).sum().item()))
+                if k_top == 0:
+                    break
+                top_idx = torch.topk(flat_s, k_top, largest=False).indices.tolist()
+                n_lo = len(lo_cands)
+                bi_l = [t // n_lo for t in top_idx]
+                bj_l = [t % n_lo for t in top_idx]
+                dv = e_cost[hi_ids[bi_l]] - e_cost[lo_ids[bj_l]]  # [k_top, S]
+                new_mxs = torch.maximum(
+                    g_cost[g_hi].unsqueeze(0) - dv,
+                    g_cost[g_lo].unsqueeze(0) + dv,
+                ).mean(dim=1)
+                bk = int(torch.argmin(new_mxs).item())
+                if float(new_mxs[bk].item()) + 1e-4 < old_mx:
+                    idx_i, e_i = hi_cands[bi_l[bk]]
+                    idx_j, e_j = lo_cands[bj_l[bk]]
+                    g_slots[g_hi][idx_i] = e_j
+                    g_slots[g_lo][idx_j] = e_i
+                    dv_ij = e_cost[e_i] - e_cost[e_j]
+                    g_cost[g_hi] -= dv_ij
+                    g_cost[g_lo] += dv_ij
+                else:
+                    break
+
+            peak_cost = float(g_cost.max(dim=0).values.mean().item())
+            if peak_cost < best_peak:
+                best_peak = peak_cost
+                best_g_slots = g_slots
+                best_kfull_set = kfull_set
+
+        assert best_g_slots is not None
+        g_slots = best_g_slots
+        kfull_set = best_kfull_set
+
+        # Fill any leftover slots on each GPU with a same-GPU duplicate of its coldest
+        # k=1 expert so every expert has k_unique in {1, ep_size} and L2 coalesces
+        # duplicate slots to M_e=0 automatically (all_single_rank_target == True).
+        for g in range(ep_size):
+            slots_g = list(g_slots[g])
+            non_kfull = [e for e in slots_g if e not in kfull_set]
+            pad_expert = (
+                min(non_kfull, key=lambda e: (float(mu[e].item()), e))
+                if non_kfull
+                else slots_g[-1]
+            )
+            while len(slots_g) < local_cap:
+                slots_g.append(pad_expert)
+            out[layer, g * local_cap : (g + 1) * local_cap] = torch.tensor(
+                slots_g, dtype=torch.int64
+            )
+    return out
+
+
 def _assignment(weight: list[list[int]]) -> list[int]:
     """Maximum-weight perfect matching, rows to columns (Hungarian, O(n^3))."""
 
@@ -651,7 +1022,10 @@ class AdaptivePlacementPlanner(PlacementPlanner):
         values: dict[str, float | int] = {}
         for name, env, default, kind in _TUNABLES:
             value = self._overrides[name]
-            values[name] = kind(os.environ.get(env, default)) if value is None else kind(value)
+            resolved = kind(os.environ.get(env, default)) if value is None else kind(value)
+            if isinstance(resolved, float) and not math.isfinite(resolved):
+                raise ValueError(f"Adaptive placement needs finite {name}, got {resolved}.")
+            values[name] = resolved
         for name, bound, inclusive in _BOUNDS:
             value = values[name]
             if value < bound or (value == bound and not inclusive):
@@ -709,6 +1083,14 @@ class AdaptivePlacementPlanner(PlacementPlanner):
 
         def fresh_plan(count: Tensor) -> Tensor:
             # EPLB plans every layer independently, so a subset of layers can be planned alone.
+            if use_physics_locality and count.dim() == 3 and count.shape[0] >= 2:
+                return physics_locality_pack_layers(
+                    count.permute(1, 0, 2),
+                    topology.num_physical_experts,
+                    ep_size,
+                    num_nodes=1,
+                    shrinkage=tun.cov_shrinkage,
+                )
             p2l, _, _ = rebalance_experts(
                 tokens_per_expert=count,
                 num_physical_experts=topology.num_physical_experts,
@@ -722,6 +1104,16 @@ class AdaptivePlacementPlanner(PlacementPlanner):
 
         current: Mapping[int, PlacementSnapshot] | None = request.current
         num_layers, num_logical = logical_count.shape[1:]
+        use_physics_locality = (
+            policy.metadata.get("a2a_backend") == A2A_MEGAMOE
+            and topology.num_nodes == 1
+            and ep_size > 1
+            and (topology.num_physical_experts - num_logical) >= (ep_size - 1)
+            and (
+                topology.active_ranks is None
+                or bool(torch.as_tensor(topology.active_ranks).all())
+            )
+        )
         reason = None
         if not current or any(layer not in current for layer in range(num_layers)):
             reason = "no committed placement"  # startup
@@ -747,10 +1139,30 @@ class AdaptivePlacementPlanner(PlacementPlanner):
             # serves; while some are inactive, defer to the base EPLB variant.
             reason = "inactive EP ranks"
         if reason is not None or current is None:  # (current is None implies a reason)
-            logger.info("adaptive placement: %s, planning every layer with EPLB", reason)
             if reason != "committed placement covers other layers":
                 # Every layer is re-planned from this window: its statistics restart.
                 self.reset()
+            if use_physics_locality and logical_count.shape[0] >= 2:
+                logger.info(
+                    "adaptive placement: %s, planning every layer with physics_locality",
+                    reason,
+                )
+                p2l = physics_locality_pack_layers(
+                    logical_count.permute(1, 0, 2),
+                    topology.num_physical_experts,
+                    ep_size,
+                    num_nodes=1,
+                    shrinkage=tun.cov_shrinkage,
+                )
+                l2p, count = maps_from_physical_to_logical(p2l, num_logical)
+                device = logical_count.device
+                return PlacementPlan(
+                    physical_to_logical_map=p2l.to(device),
+                    logical_to_all_physical_map=l2p.to(device),
+                    logical_to_physical_count=count.to(device),
+                    metadata={**metadata, "adaptive": reason, "physics_locality": True},
+                )
+            logger.info("adaptive placement: %s, planning every layer with EPLB", reason)
             p2l, l2p, count = rebalance_experts(
                 tokens_per_expert=logical_count,
                 num_physical_experts=topology.num_physical_experts,
@@ -773,7 +1185,15 @@ class AdaptivePlacementPlanner(PlacementPlanner):
                 for layer in range(num_layers)
             ]
         )
-        window = logical_count.to(torch.float64).sum(0).cpu()
+        raw_samples = logical_count.to(torch.float64).cpu()
+        layer_med_rows = torch.zeros(num_layers, dtype=torch.float64)
+        sample_rows_all = raw_samples.sum(-1)  # [S_win, L]
+        for l_idx in range(num_layers):
+            col = sample_rows_all[:, l_idx]
+            nz_col = col[col > 0.0]
+            if nz_col.numel() > 0:
+                layer_med_rows[l_idx] = float(nz_col.median().item())
+        window = raw_samples.sum(0)
         if self._recent and (
             self._recent[0].shape != window.shape or self._recent.maxlen != tun.recent_checks
         ):
@@ -807,8 +1227,11 @@ class AdaptivePlacementPlanner(PlacementPlanner):
                 layers = [fast[i] for i in keep]
                 index = torch.tensor(layers, device=logical_count.device)
                 plans = fresh_plan(logical_count[:, index, :])
+                actual_gain = before[layers] - rank_imbalance(plans, window[layers], ep_size)
                 for j, i in enumerate(keep):
-                    gains[fast[i]], proposals[fast[i]] = float(gain[i]), plans[j]
+                    eff_gain = min(float(gain[i]), float(actual_gain[j]))
+                    if eff_gain >= tun.fast_gain:
+                        gains[fast[i]], proposals[fast[i]] = eff_gain, plans[j]
         fast_layers = set(proposals)
 
         # Slow path: a plan fitted on the older windows must beat the committed
@@ -838,10 +1261,65 @@ class AdaptivePlacementPlanner(PlacementPlanner):
                     past, recent[slow], ep_size
                 )
                 keep = [i for i, g in enumerate(gain.tolist()) if g >= tun.min_gain]
+                if use_physics_locality and keep:
+                    # Do not let mean-only slow path overwrite an active full-rank local-cache
+                    # layout with fractional replicas unless it stays local-cache optimal.
+                    comm_loc = _full_rank_local_hit_rate(
+                        committed[slow], recent[slow].unsqueeze(1), ep_size
+                    )
+                    past_loc = _full_rank_local_hit_rate(
+                        past, recent[slow].unsqueeze(1), ep_size
+                    )
+                    keep = [
+                        i
+                        for i in keep
+                        if float(comm_loc[i] - past_loc[i]) < 0.05
+                        or float(before[slow[i]]) > tun.drift_threshold
+                    ]
                 if keep:
-                    plans = fresh_plan(longrun[[slow[i] for i in keep]].unsqueeze(0))
-                    for j, i in enumerate(keep):
-                        gains[slow[i]], proposals[slow[i]] = float(gain[i]), plans[j]
+                    slow_layers = [slow[i] for i in keep]
+                    if use_physics_locality and len(self._recent) >= 2:
+                        rec_lse = torch.stack(list(self._recent), dim=1)[slow_layers]
+                        plans = physics_locality_pack_layers(
+                            rec_lse,
+                            topology.num_physical_experts,
+                            ep_size,
+                            num_nodes=1,
+                            shrinkage=tun.cov_shrinkage,
+                            target_rows_per_step=layer_med_rows[slow_layers],
+                        )
+                        comm_cost = _physics_peak_cost(
+                            committed[slow_layers],
+                            rec_lse,
+                            ep_size,
+                            target_rows_per_step=layer_med_rows[slow_layers],
+                        )
+                        plan_cost = _physics_peak_cost(
+                            plans,
+                            rec_lse,
+                            ep_size,
+                            target_rows_per_step=layer_med_rows[slow_layers],
+                        )
+                        actual_gain = rank_imbalance(
+                            committed[slow_layers], recent[slow_layers], ep_size
+                        ) - rank_imbalance(plans, recent[slow_layers], ep_size)
+                        for j, i in enumerate(keep):
+                            eff_gain = min(float(gain[i]), float(actual_gain[j]))
+                            cost_ok = (
+                                float(plan_cost[j]) < float(comm_cost[j]) * 0.995
+                                or float(before[slow[i]]) > tun.drift_threshold
+                            )
+                            if eff_gain >= tun.min_gain and cost_ok:
+                                gains[slow[i]], proposals[slow[i]] = eff_gain, plans[j]
+                    else:
+                        plans = fresh_plan(longrun[slow_layers].unsqueeze(0))
+                        actual_gain = rank_imbalance(
+                            committed[slow_layers], recent[slow_layers], ep_size
+                        ) - rank_imbalance(plans, recent[slow_layers], ep_size)
+                        for j, i in enumerate(keep):
+                            eff_gain = min(float(gain[i]), float(actual_gain[j]))
+                            if eff_gain >= tun.min_gain:
+                                gains[slow[i]], proposals[slow[i]] = eff_gain, plans[j]
 
         # Record individual forward samples for the covariance/burst path.
         if self._samples.maxlen != tun.cov_max_samples:
@@ -849,7 +1327,6 @@ class AdaptivePlacementPlanner(PlacementPlanner):
         window_start_seq = self._sample_seq
         cur_window_id = self._window_id
         self._window_id += 1
-        raw_samples = logical_count.to(torch.float64).cpu()
         num_win_samples = raw_samples.shape[0]
         active_layers = window.sum(-1) > 0
         per_sample_min = (
@@ -857,18 +1334,32 @@ class AdaptivePlacementPlanner(PlacementPlanner):
             if tun.min_rows_per_slot > 0.0
             else 0.0
         )
+        win_norm_samples: list[Tensor] = []
         if bool(active_layers.any()):
             sample_layer_rows = raw_samples.sum(-1)  # [S_win, L]
             mean_active_rows = sample_layer_rows[:, active_layers].mean(-1)
-            for s_idx in range(num_win_samples):
-                if float(mean_active_rows[s_idx]) > 0.0 and (
-                    per_sample_min == 0.0 or float(mean_active_rows[s_idx]) >= per_sample_min
-                ):
-                    row = raw_samples[s_idx]
-                    valid_mask = sample_layer_rows[s_idx] > 0.0
-                    norm_row = row / row.sum(-1, keepdim=True).clamp_min(1.0)
-                    self._samples.append((self._sample_seq, cur_window_id, norm_row, valid_mask))
-                    self._sample_seq += 1
+            qualifying = [
+                s_idx
+                for s_idx in range(num_win_samples)
+                if float(mean_active_rows[s_idx]) > 0.0
+                and (per_sample_min == 0.0 or float(mean_active_rows[s_idx]) >= per_sample_min)
+            ]
+            # Cap samples retained per window so one large recorder buffer
+            # (e.g. buffer_size=250 > cov_max_samples=128) can never evict all
+            # prior windows and starve window-aligned 2-fold CV.
+            per_win_cap = max(1, tun.cov_max_samples // max(tun.recent_checks, 2))
+            if len(qualifying) > per_win_cap:
+                chosen_pos = torch.linspace(0, len(qualifying) - 1, per_win_cap).round().long().tolist()
+                retained_idxs = [qualifying[p] for p in chosen_pos]
+            else:
+                retained_idxs = qualifying
+            for s_idx in retained_idxs:
+                row = raw_samples[s_idx]
+                valid_mask = sample_layer_rows[s_idx] > 0.0
+                norm_row = row / row.sum(-1, keepdim=True).clamp_min(1.0)
+                self._samples.append((self._sample_seq, cur_window_id, norm_row, valid_mask))
+                win_norm_samples.append(norm_row)
+                self._sample_seq += 1
 
         # Covariance path: burst-aware replication and covariance packing for
         # layers whose mean load looks balanced yet per-step imbalance is high.
@@ -892,7 +1383,21 @@ class AdaptivePlacementPlanner(PlacementPlanner):
             and (self._sample_seq - self._cov_last_check_seq) >= check_gap
         )
 
-        def cov_pack(xs: Tensor) -> Tensor:
+        def cov_pack(xs: Tensor, target_layers: list[int] | None = None) -> Tensor:
+            if use_physics_locality:
+                rows_arg = (
+                    layer_med_rows[target_layers]
+                    if target_layers is not None
+                    else None
+                )
+                return physics_locality_pack_layers(
+                    xs,
+                    topology.num_physical_experts,
+                    ep_size,
+                    num_nodes=1,
+                    shrinkage=tun.cov_shrinkage,
+                    target_rows_per_step=rows_arg,
+                )
             return covariance_pack_layers(
                 xs,
                 topology.num_physical_experts,
@@ -903,6 +1408,68 @@ class AdaptivePlacementPlanner(PlacementPlanner):
                 beta_std=tun.cov_beta_std,
                 shrinkage=tun.cov_shrinkage,
             )
+
+        # Upgrade fast/slow proposals with covariance/physics-aware packing whenever
+        # enough per-step samples are available and cov_pack strictly lowers
+        # per-step rank imbalance (or raises local-hit rate on MegaMoE) without
+        # hurting mean balance on those samples.
+        # For fast-path layers, both the previous and current windows have been
+        # confirmed in the same drifted regime, so pooling both windows doubles
+        # the sample count for covariance estimation without delaying adaptation.
+        if (
+            proposals
+            and tun.cov_min_samples > 0
+            and ep_size > 1
+            and topology.num_physical_experts >= num_logical
+            and len(win_norm_samples) >= tun.cov_min_samples
+        ):
+            prev_wid = cur_window_id - 1
+            fast_upgrade_layers = sorted(layer for layer in proposals if layer in fast_layers)
+            other_upgrade_layers = sorted(layer for layer in proposals if layer not in fast_layers)
+
+            def _apply_cov_upgrade(target_layers: list[int], x_samples: Tensor) -> None:
+                if not target_layers or x_samples.shape[1] < tun.cov_min_samples:
+                    return
+                base_plans = torch.stack([proposals[layer] for layer in target_layers])
+                cov_plans = cov_pack(x_samples, target_layers)
+                base_s_imb = sample_rank_imbalance(base_plans, x_samples, ep_size)
+                cov_s_imb = sample_rank_imbalance(cov_plans, x_samples, ep_size)
+                mean_prop = x_samples.mean(dim=1)
+                base_m_imb = rank_imbalance(base_plans, mean_prop, ep_size)
+                cov_m_imb = rank_imbalance(cov_plans, mean_prop, ep_size)
+                loc_gain = (
+                    _full_rank_local_hit_rate(cov_plans, x_samples, ep_size)
+                    - _full_rank_local_hit_rate(base_plans, x_samples, ep_size)
+                    if use_physics_locality
+                    else torch.zeros(len(target_layers), dtype=torch.float64)
+                )
+                for idx, layer in enumerate(target_layers):
+                    req_gain = tun.fast_gain if layer in fast_layers else tun.min_gain
+                    new_m_gain = float(before[layer]) - float(cov_m_imb[idx])
+                    if (
+                        (
+                            float(cov_s_imb[idx]) < float(base_s_imb[idx])
+                            or (
+                                use_physics_locality
+                                and float(loc_gain[idx]) >= 0.08
+                                and float(cov_s_imb[idx]) <= float(base_s_imb[idx]) + 0.02
+                            )
+                        )
+                        and float(cov_m_imb[idx]) <= float(base_m_imb[idx]) + 0.02
+                        and new_m_gain >= req_gain
+                    ):
+                        proposals[layer] = cov_plans[idx]
+                        gains[layer] = min(gains[layer], new_m_gain)
+
+            if fast_upgrade_layers:
+                two_win = [
+                    t for _, wid, t, _ in self._samples if wid in (prev_wid, cur_window_id)
+                ]
+                x_fast = torch.stack(two_win, dim=1)[fast_upgrade_layers]
+                _apply_cov_upgrade(fast_upgrade_layers, x_fast)
+            if other_upgrade_layers:
+                x_other = torch.stack(win_norm_samples, dim=1)[other_upgrade_layers]
+                _apply_cov_upgrade(other_upgrade_layers, x_other)
 
         if can_cov:
             seqs = [seq for seq, _, _, _ in self._samples]
@@ -944,19 +1511,24 @@ class AdaptivePlacementPlanner(PlacementPlanner):
                 )
                 mid = win_starts[mid_win]
                 cur_imb = sample_rank_imbalance(committed[grp], x_grp, ep_size)
-                over_idx = (cur_imb > tun.threshold).nonzero().flatten().tolist()
+                if use_physics_locality:
+                    has_frac = _has_fractional_replicas(committed[grp], num_logical, ep_size)
+                    over_mask = (cur_imb > tun.threshold) | has_frac
+                else:
+                    over_mask = cur_imb > tun.threshold
+                over_idx = over_mask.nonzero().flatten().tolist()
                 if not over_idx:
                     continue
                 cand_layers = [grp[i] for i in over_idx]
                 x_cand = x_grp[over_idx]
                 x_a = x_cand[:, :mid, :]
                 x_b = x_cand[:, mid:, :]
-                if x_a.shape[1] == x_b.shape[1]:
+                if not use_physics_locality and x_a.shape[1] == x_b.shape[1]:
                     both = cov_pack(torch.cat([x_a, x_b], dim=0))
                     p_a, p_b = both[: len(cand_layers)], both[len(cand_layers) :]
                 else:
-                    p_a = cov_pack(x_a)
-                    p_b = cov_pack(x_b)
+                    p_a = cov_pack(x_a, cand_layers)
+                    p_b = cov_pack(x_b, cand_layers)
                 # Use per-window median cross-validation gain capped by the
                 # fold mean so a single-window burst cannot inflate CV gain.
                 comm_cand = committed[cand_layers]
@@ -997,28 +1569,105 @@ class AdaptivePlacementPlanner(PlacementPlanner):
                 cur_gain = win_gain_ab[:, -1]
                 base_imb = 0.5 * (win_base_a.median(dim=1).values + win_base_b.median(dim=1).values)
                 cv_gain = 0.5 * (gain_a_on_b + gain_b_on_a)
-                keep = [
-                    i
-                    for i, (g, ga, gb, gc, b) in enumerate(
-                        zip(
-                            cv_gain.tolist(),
-                            gain_a_on_b.tolist(),
-                            gain_b_on_a.tolist(),
-                            cur_gain.tolist(),
-                            base_imb.tolist(),
-                        )
+                if use_physics_locality:
+                    loc_ab = _full_rank_local_hit_rate(p_a, x_b, ep_size) - _full_rank_local_hit_rate(
+                        comm_cand, x_b, ep_size
                     )
-                    if ga > 0.0
-                    and gb > 0.0
-                    and gc > 0.0
-                    and g >= min_cov_gain
-                    and g >= tun.cov_rel_gain * max(b - 1.0, 1e-6)
-                ]
+                    loc_ba = _full_rank_local_hit_rate(p_b, x_a, ep_size) - _full_rank_local_hit_rate(
+                        comm_cand, x_a, ep_size
+                    )
+                    s_last, e_last = win_bounds[-1]
+                    x_last = x_cand[:, s_last:e_last, :]
+                    loc_cur = _full_rank_local_hit_rate(
+                        p_a, x_last, ep_size
+                    ) - _full_rank_local_hit_rate(
+                        comm_cand, x_last, ep_size
+                    )
+                    rows_cand = layer_med_rows[cand_layers]
+                    c_comm_b = _physics_peak_cost(
+                        comm_cand, x_b, ep_size, target_rows_per_step=rows_cand
+                    )
+                    c_pa_b = _physics_peak_cost(
+                        p_a, x_b, ep_size, target_rows_per_step=rows_cand
+                    )
+                    c_comm_a = _physics_peak_cost(
+                        comm_cand, x_a, ep_size, target_rows_per_step=rows_cand
+                    )
+                    c_pb_a = _physics_peak_cost(
+                        p_b, x_a, ep_size, target_rows_per_step=rows_cand
+                    )
+                    c_comm_last = _physics_peak_cost(
+                        comm_cand, x_last, ep_size, target_rows_per_step=rows_cand
+                    )
+                    c_pa_last = _physics_peak_cost(
+                        p_a, x_last, ep_size, target_rows_per_step=rows_cand
+                    )
+                    phys_ab = (c_comm_b - c_pa_b) / c_comm_b.clamp_min(1e-9)
+                    phys_ba = (c_comm_a - c_pb_a) / c_comm_a.clamp_min(1e-9)
+                    phys_cur = (c_comm_last - c_pa_last) / c_comm_last.clamp_min(1e-9)
+                else:
+                    loc_ab = torch.zeros(len(cand_layers), dtype=torch.float64)
+                    loc_ba = loc_ab
+                    loc_cur = loc_ab
+                    phys_ab = loc_ab
+                    phys_ba = loc_ab
+                    phys_cur = loc_ab
+                keep = []
+                keep_gain: dict[int, float] = {}
+                for i, (g, ga, gb, gc, b, lab, lba, lcur, pab, pba, pcur) in enumerate(
+                    zip(
+                        cv_gain.tolist(),
+                        gain_a_on_b.tolist(),
+                        gain_b_on_a.tolist(),
+                        cur_gain.tolist(),
+                        base_imb.tolist(),
+                        loc_ab.tolist(),
+                        loc_ba.tolist(),
+                        loc_cur.tolist(),
+                        phys_ab.tolist(),
+                        phys_ba.tolist(),
+                        phys_cur.tolist(),
+                    )
+                ):
+                    imb_ok = (
+                        ga > 0.0
+                        and gb > 0.0
+                        and gc > 0.0
+                        and g >= min_cov_gain
+                        and g >= tun.cov_rel_gain * max(b - 1.0, 1e-6)
+                    )
+                    loc_ok = (
+                        use_physics_locality
+                        and lab >= 0.08
+                        and lba >= 0.08
+                        and lcur >= 0.08
+                        and ga >= -0.02
+                        and gb >= -0.02
+                        and gc >= -0.02
+                    )
+                    phys_ok = (
+                        use_physics_locality
+                        and pab >= 0.008
+                        and pba >= 0.008
+                        and pcur >= 0.008
+                        and ga >= -0.02
+                        and gb >= -0.02
+                        and gc >= -0.02
+                    )
+                    if imb_ok or loc_ok or phys_ok:
+                        keep.append(i)
+                        eff_g = g
+                        if loc_ok:
+                            eff_g = max(eff_g, 0.25 * 0.5 * (lab + lba))
+                        if phys_ok:
+                            eff_g = max(eff_g, 0.5 * (pab + pba))
+                        keep_gain[i] = eff_g
                 if keep:
-                    plans = cov_pack(x_cand[keep])
+                    keep_layers = [cand_layers[i] for i in keep]
+                    plans = cov_pack(x_cand[keep], keep_layers)
                     for j, i in enumerate(keep):
                         layer = cand_layers[i]
-                        gains[layer], proposals[layer] = float(cv_gain[i]), plans[j]
+                        gains[layer], proposals[layer] = float(keep_gain[i]), plans[j]
                         cov_layers.add(layer)
 
         # Cost gate: move the layers worth their slots, together, and only if

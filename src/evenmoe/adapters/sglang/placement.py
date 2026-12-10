@@ -54,13 +54,28 @@ def _expert_layout(context: RuntimeContext):
 
 
 def _placement_policy_name(context: RuntimeContext) -> str:
-    """The L1 policy SGLang runs: the one the routing pipeline requires
-    (UltraEP's own placement), otherwise ``--eplb-algorithm``."""
+    """The L1 policy SGLang runs.
+
+    Precedence:
+    1. A routing pipeline's hard-coupled L1 policy (``ultraep``).
+    2. For unified ``auto``, the balancer's resolved L1 policy (default
+       ``adaptive``) unless ``--eplb-algorithm`` was explicitly overridden away
+       from SGLang's default ``"auto"``.
+    3. ``--eplb-algorithm`` as configured.
+    """
     from evenmoe.core.routing_pipeline import RoutingPipeline
 
     moe = context.config_bag("exec").moe
     pipeline = RoutingPipeline.from_value(moe.moe_load_balancer_algorithm)
-    return pipeline.placement_policy or moe.eplb_algorithm
+    if pipeline.placement_policy is not None:
+        return pipeline.placement_policy
+    if pipeline.is_auto:
+        mlb = getattr(context.resources, "moe_load_balancer", None)
+        if mlb is not None and mlb.placement_policy is not None:
+            return mlb.placement_policy
+        if moe.eplb_algorithm in (None, "auto"):
+            return pipeline.default_placement_policy or "adaptive"
+    return moe.eplb_algorithm
 
 
 def _placement(context: RuntimeContext):
@@ -151,6 +166,13 @@ def to_placement_request(
                 "rank": context.parallel.moe_ep_rank,
                 "num_nvl_ranks": layout["ep_size"] // context.parallel.nnodes,
             }
+        elif policy_metadata is None and algorithm == "adaptive":
+            from evenmoe.adapters.sglang.routing import a2a_backend_from_sglang
+
+            raw_a2a = getattr(context.config_bag("exec").moe, "moe_a2a_backend", None)
+            a2a_backend = a2a_backend_from_sglang(raw_a2a)
+            if a2a_backend is not None:
+                policy_metadata = {"a2a_backend": a2a_backend}
     if num_physical_experts is None or num_local_physical_experts is None or num_nodes is None:
         raise ValueError("Placement requires a context or explicit expert and node counts.")
 

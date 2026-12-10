@@ -8,13 +8,14 @@ from typing import Protocol, runtime_checkable
 from evenmoe.core.types import PlacementPlan, PlacementRequest
 
 _L1_DATA_VIEWS = ("global", "per_source_rank")
+_L1_REFRESH_MODES = ("periodic", "per_layer")
 
 
 @runtime_checkable
 class PlacementPlanner(Protocol):
     """Framework-neutral L1 candidate-placement policy.
 
-    Three optional extensions let the framework ask the planner instead of
+    Four optional extensions let the framework ask the planner instead of
     special-casing it.
 
     The class attribute ``logical_count`` names the data view of
@@ -40,6 +41,12 @@ class PlacementPlanner(Protocol):
     :meth:`MoELoadBalancer.placement_uses_committed` and pass it only then.
     ``adaptive`` declares it: it keeps every layer whose traffic still fits
     the committed placement.
+
+    The class attribute ``refresh_mode`` declares whether the framework should
+    invoke the planner during periodic whole-model rebalances (``"periodic"``,
+    the default) or one layer at a time inside the forward pass
+    (``"per_layer"``, declared by ``ultraep``). Frameworks read it through
+    :meth:`MoELoadBalancer.placement_refresh_mode`.
     """
 
     def plan(self, request: PlacementRequest) -> PlacementPlan: ...

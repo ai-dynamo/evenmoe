@@ -20,6 +20,7 @@ from evenmoe.adapters.sglang.placement import (
 from evenmoe.adapters.sglang.routing import (
     SGLangRoutingOutput,
     a2a_backend_from_sglang,
+    configure_load_balancer_for_deployment,
     count_logical_experts,
     resolve_sglang_a2a_backend,
     to_deployment_config,
@@ -33,6 +34,7 @@ __all__ = [
     "SGLangRoutingOutput",
     "a2a_backend_from_sglang",
     "commit_placement",
+    "configure_load_balancer_for_deployment",
     "count_logical_experts",
     "plan_initial_placement",
     "resolve_sglang_a2a_backend",

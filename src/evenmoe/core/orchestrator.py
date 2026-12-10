@@ -3,16 +3,19 @@
 
 from __future__ import annotations
 
+import logging
 from collections.abc import Callable, Mapping
 from dataclasses import replace
 
-from evenmoe.core.l1 import _L1_DATA_VIEWS, PlacementPlanner
+from evenmoe.core.auto import AutoPolicySelection, resolve_auto_policy
+from evenmoe.core.l1 import _L1_DATA_VIEWS, _L1_REFRESH_MODES, PlacementPlanner
 from evenmoe.core.l2 import (
     GlobalLogicalCountConsumer,
     RoutingCollectives,
     TokenRouter,
 )
 from evenmoe.core.policy import (
+    ExpertDeploymentConfig,
     PolicyRegistry,
     RouterBuildContext,
     RoutingCapabilities,
@@ -32,6 +35,8 @@ from evenmoe.core.types import (
     RoutingRequest,
     TensorLike,
 )
+
+logger = logging.getLogger(__name__)
 
 RankLoadCounter = Callable[[object, PlacementSnapshot | None, RoutingPolicyConfig], object]
 
@@ -78,6 +83,7 @@ class MoELoadBalancer:
             if placement_policy is None
             else placement_policy
         )
+        self._explicit_placement_policy = not configured_placement.is_disabled
         required_placement = self._routing_pipeline.placement_policy
         if configured_placement.is_disabled and required_placement is not None:
             configured_placement = PlacementPolicyConfig(name=required_placement)
@@ -89,11 +95,21 @@ class MoELoadBalancer:
                 f"Routing pipeline {self._routing_pipeline.name!r} requires placement "
                 f"policy {required_placement!r}, not {configured_placement.name!r}."
             )
+        elif (
+            configured_placement.is_disabled
+            and self._routing_pipeline.default_placement_policy is not None
+        ):
+            configured_placement = PlacementPolicyConfig(
+                name=self._routing_pipeline.default_placement_policy
+            )
         # TODO: Apply the same compatibility check to request-time overrides:
         # PlacementRequest.policy against the configured L2 pipeline, and
         # RoutingRequest.policies against the configured L1 policy.
         self._configured_placement_policy = configured_placement
         self._collectives = collectives
+        self._is_auto = self._routing_pipeline.is_auto
+        self._auto_selection: AutoPolicySelection | None = None
+        self._router_build_context: RouterBuildContext | None = None
 
     @classmethod
     def from_algorithm(
@@ -106,6 +122,7 @@ class MoELoadBalancer:
         collectives: RoutingCollectives | None = None,
         registry: PolicyRegistry | None = None,
         placement_policy: PlacementPolicyConfig | str | None = None,
+        deployment: ExpertDeploymentConfig | None = None,
         **options: object,
     ) -> MoELoadBalancer:
         """Build the routers one algorithm expression selects.
@@ -120,30 +137,133 @@ class MoELoadBalancer:
         per-call ``placement_policy`` argument or ``PlacementRequest.policy``
         still overrides it for one call, and the constructor's L1/L2
         compatibility check applies to it. It is not part of ``options``.
+
+        When ``algorithm`` is unified ``"auto"``, passing ``deployment``
+        resolves both L1 placement and L2 routing (including ``waterfill`` on
+        shared-expert models) immediately; omitting it defers resolution until
+        :meth:`configure_for_deployment` is called at model load.
         """
 
-        pipeline = RoutingPipeline.from_value(algorithm, registry=registry)
+        if registry is None:
+            from evenmoe.policies.registry import builtin_registry
+
+            registry = builtin_registry()
+
+        parsed = RoutingPipeline.from_value(algorithm, registry=registry)
+        was_auto = parsed.is_auto
+        selection: AutoPolicySelection | None = None
+        effective_placement = placement_policy
+        explicit_placement = (
+            placement_policy is not None
+            and not PlacementPolicyConfig.from_value(placement_policy).is_disabled
+        )
+        if was_auto and deployment is not None:
+            if deployment.ep_size is None:
+                deployment = replace(deployment, ep_size=ep_size)
+            selection = resolve_auto_policy(deployment, registry=registry)
+            pipeline = selection.routing_pipeline
+            if not explicit_placement:
+                effective_placement = selection.placement_policy
+        else:
+            pipeline = parsed
+
+        context_options = dict(options)
+        if deployment is not None and deployment.a2a_backend is not None:
+            context_options.setdefault("a2a_backend", deployment.a2a_backend)
         context = RouterBuildContext(
             ep_size=ep_size,
             source_rank=source_rank,
             experts_per_rank=experts_per_rank,
-            options=options,
+            options=context_options,
         )
-        routers: dict[str, TokenRouter] = {}
-        for step in pipeline.steps:
-            if step.spec.build_router is None:
-                raise ValueError(
-                    f"Routing policy {step.spec.name!r} does not declare build_router; "
-                    "construct MoELoadBalancer with an explicit routing_policies mapping."
-                )
-            routers[step.spec.name] = step.spec.build_router(context)
-        return cls(
+        routers = _build_routers_for_pipeline(pipeline, context)
+        balancer = cls(
             routing_policies=routers,
             routing_pipeline=pipeline,
-            placement_policy=placement_policy,
+            placement_policy=effective_placement,
             collectives=collectives,
             registry=registry,
         )
+        balancer._is_auto = was_auto
+        balancer._auto_selection = selection
+        balancer._explicit_placement_policy = explicit_placement
+        balancer._router_build_context = context
+        return balancer
+
+    @property
+    def is_auto(self) -> bool:
+        """Whether this balancer was configured in unified L1+L2 ``auto`` mode."""
+
+        return self._is_auto
+
+    @property
+    def auto_selection(self) -> AutoPolicySelection | None:
+        """The resolved L1+L2 selection when unified ``auto`` has resolved."""
+
+        return self._auto_selection
+
+    def configure_for_deployment(
+        self, deployment: ExpertDeploymentConfig
+    ) -> AutoPolicySelection | None:
+        """Resolve unified ``auto`` for a concrete deployment, or validate an explicit pipeline.
+
+        Frameworks whose load balancer is created before the model layout is
+        known (for example SGLang, which builds the balancer before resolving
+        shared-expert fusion) call this once model facts are available.
+
+        - In unified ``auto`` mode, this resolves both L1 placement and L2
+          routing (including ``waterfill`` when supported), builds the active
+          routers, and returns the :class:`AutoPolicySelection`.
+        - For an explicit pipeline, this validates applicability via
+          :meth:`RoutingPipeline.is_applicable` and returns ``None``.
+        """
+
+        if not self._is_auto:
+            reason = self._routing_pipeline.is_applicable(deployment)
+            if reason is not None:
+                raise ValueError(reason)
+            return None
+
+        if deployment.ep_size is None and self._router_build_context is not None:
+            deployment = replace(deployment, ep_size=self._router_build_context.ep_size)
+        selection = resolve_auto_policy(deployment, registry=self._registry)
+        pipeline = selection.routing_pipeline
+        if self._router_build_context is not None:
+            build_ctx = self._router_build_context
+            if deployment.a2a_backend is not None:
+                build_opts = dict(build_ctx.options)
+                build_opts.setdefault("a2a_backend", deployment.a2a_backend)
+                build_ctx = replace(build_ctx, options=build_opts)
+            routers = _build_routers_for_pipeline(pipeline, build_ctx)
+        else:
+            missing = [
+                step.spec.name
+                for step in pipeline.steps
+                if step.spec.name not in self._routing_policies
+            ]
+            if missing:
+                raise ValueError(
+                    f"Cannot configure 'auto' for deployment: missing router(s) {missing} "
+                    "and balancer was not constructed via MoELoadBalancer.from_algorithm."
+                )
+            routers = {
+                step.spec.name: self._routing_policies[step.spec.name]
+                for step in pipeline.steps
+            }
+        self._routing_pipeline = pipeline
+        self._routing_policies = routers
+        if not self._explicit_placement_policy:
+            self._configured_placement_policy = PlacementPolicyConfig(
+                name=selection.placement_policy
+            )
+        self._auto_selection = selection
+        logger.info(
+            "EvenMoE auto resolved: L1=%s, L2=%s (%s)",
+            self.placement_policy,
+            pipeline.name,
+            "; ".join(f"{k}: {v}" for k, v in selection.reasons.items()),
+        )
+        return selection
 
     @property
     def routing_pipeline(self) -> RoutingPipeline:
@@ -371,6 +491,27 @@ class MoELoadBalancer:
             placement_policy = self._configured_placement_policy.name
         planner = self._placement_planner(placement_policy)
         return bool(getattr(planner, "uses_committed_placement", False))
+
+    def placement_refresh_mode(self, placement_policy: str | None = None) -> str:
+        """Whether an L1 policy refreshes periodically or per layer inside forward.
+
+        ``"periodic"`` (the default): whole-model rebalances driven by the
+        framework's periodic EPLB scheduler (``eplb``, ``adaptive``).
+        ``"per_layer"``: one layer at a time inside forward (``ultraep``).
+        """
+
+        if placement_policy is None:
+            if self._configured_placement_policy.is_disabled:
+                return "periodic"
+            placement_policy = self._configured_placement_policy.name
+        planner = self._placement_planner(placement_policy)
+        mode = getattr(planner, "refresh_mode", "periodic")
+        if mode not in _L1_REFRESH_MODES:
+            raise ValueError(
+                f"Placement policy {placement_policy!r} declares refresh_mode={mode!r}; "
+                f"an L1 policy may declare one of {_L1_REFRESH_MODES}."
+            )
+        return mode
 
     def aggregate_logical_count(
         self,
@@ -668,6 +809,21 @@ class MoELoadBalancer:
         if self._collectives is None:
             raise RuntimeError("RoutingCollectives is required for this routing pipeline.")
         return self._collectives.rank
+
+
+def _build_routers_for_pipeline(
+    pipeline: RoutingPipeline,
+    context: RouterBuildContext,
+) -> dict[str, TokenRouter]:
+    routers: dict[str, TokenRouter] = {}
+    for step in pipeline.steps:
+        if step.spec.build_router is None:
+            raise ValueError(
+                f"Routing policy {step.spec.name!r} does not declare build_router; "
+                "construct MoELoadBalancer with an explicit routing_policies mapping."
+            )
+        routers[step.spec.name] = step.spec.build_router(context)
+    return routers
 
 
 def _count_routed_per_rank(

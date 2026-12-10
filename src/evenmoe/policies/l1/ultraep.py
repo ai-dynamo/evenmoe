@@ -37,6 +37,7 @@ class UltraEPPlacementPolicy(PlacementPlanner):
 
     name = "ultraep"
     logical_count = "per_source_rank"
+    refresh_mode = "per_layer"
 
     def __init__(
         self,
