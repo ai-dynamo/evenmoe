@@ -12,6 +12,7 @@ from torch import Tensor
 
 _BLOCK_SIZE = 128
 _LOCAL_PREFERENCE_DENOMINATOR = 10
+_RANKS_PER_WORD = 32
 
 
 def waterfill_select(
@@ -49,6 +50,9 @@ def waterfill_select(
         raise ValueError("Waterfill output buffer must be on the input device.")
 
     grid = (triton.cdiv(num_tokens, _BLOCK_SIZE),)
+    # tl.arange needs a power-of-two extent, and one int32 word holds the
+    # candidate bits of only 32 ranks, so pad both for any EP size.
+    num_mask_words = triton.cdiv(world_size, _RANKS_PER_WORD)
     preference_numerator = max(
         round(local_preference * _LOCAL_PREFERENCE_DENOMINATOR),
         1,
@@ -68,6 +72,8 @@ def waterfill_select(
         _LOCAL_PREFERENCE_DENOMINATOR,
         ALLOW_ALL_RANKS=allow_all_ranks,
         BLOCK_SIZE=_BLOCK_SIZE,
+        RANKS_PAD=triton.next_power_of_2(world_size),
+        MASK_WORDS_PAD=triton.next_power_of_2(num_mask_words),
     )
     return chosen_rank
 
@@ -87,6 +93,8 @@ def _waterfill_select_kernel(
     local_pref_denom,
     ALLOW_ALL_RANKS: tl.constexpr,
     BLOCK_SIZE: tl.constexpr,
+    RANKS_PAD: tl.constexpr,
+    MASK_WORDS_PAD: tl.constexpr,
 ):
     """Select one shared-expert rank per token without a host sync."""
 
@@ -94,7 +102,7 @@ def _waterfill_select_kernel(
     token_idx = pid * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)
     mask = token_idx < num_tokens
 
-    r_idx = tl.arange(0, world_size)
+    r_idx = tl.arange(0, RANKS_PAD)
     rank_load_vec = tl.load(
         rank_load_ptr + r_idx,
         mask=r_idx < world_size,
@@ -118,12 +126,19 @@ def _waterfill_select_kernel(
     has_valid = tl.zeros([BLOCK_SIZE], dtype=tl.int1)
     src_rank_i32 = tl.full([BLOCK_SIZE], source_rank, dtype=tl.int32)
 
+    # Candidate ranks of each token, one bit per rank in 32-rank int32 words:
+    # rank r lives in word r // 32 at bit r % 32. Unused with ALLOW_ALL_RANKS.
+    # Laid out [MASK_WORDS_PAD, BLOCK_SIZE] so the token axis is the inner one,
+    # as in the [BLOCK_SIZE] vectors: each thread keeps all mask words of its
+    # token in registers, and EP > 32 needs no layout conversion per mask access.
+    word_idx = tl.arange(0, MASK_WORDS_PAD)
+    candidate_words = tl.where(
+        word_idx[:, None] == source_rank // 32,
+        tl.full([MASK_WORDS_PAD, BLOCK_SIZE], 1, dtype=tl.int32) << (source_rank % 32),
+        0,
+    )
+
     if ALLOW_ALL_RANKS:
-        candidate_mask = tl.full(
-            [BLOCK_SIZE],
-            (1 << world_size) - 1,
-            dtype=tl.int32,
-        )
         for rank in range(world_size):
             target_count = tl.load(rank_load_ptr + rank).to(tl.int64)
             better = (
@@ -135,10 +150,6 @@ def _waterfill_select_kernel(
                 tl.full([BLOCK_SIZE], rank, dtype=tl.int64),
                 best_rank,
             )
-    else:
-        candidate_mask = (
-            tl.full([BLOCK_SIZE], 1, dtype=tl.int32) << src_rank_i32
-        ).to(tl.int32)
 
     for slot in range(topk):
         expert_id = tl.load(
@@ -156,12 +167,14 @@ def _waterfill_select_kernel(
                 world_size - 1,
             )
             target_rank_i32 = target_rank.to(tl.int32)
-            shift_amount = tl.where(valid, target_rank_i32, 0)
-            bit = tl.full([BLOCK_SIZE], 1, dtype=tl.int32) << shift_amount
-            candidate_mask = tl.where(
-                valid & mask,
-                candidate_mask | bit,
-                candidate_mask,
+            bit = tl.full([BLOCK_SIZE], 1, dtype=tl.int32) << (target_rank_i32 % 32)
+            hit = (word_idx[:, None] == (target_rank_i32 // 32)[None, :]) & (
+                valid & mask
+            )[None, :]
+            candidate_words = tl.where(
+                hit,
+                candidate_words | bit[None, :],
+                candidate_words,
             )
 
             target_count = tl.load(
@@ -177,7 +190,7 @@ def _waterfill_select_kernel(
 
     total_weight = tl.zeros([BLOCK_SIZE], dtype=tl.int32)
     for rank in range(world_size):
-        present = ((candidate_mask >> rank) & 1) == 1
+        present = _is_candidate(candidate_words, word_idx, rank, ALLOW_ALL_RANKS)
         rank_load = tl.load(rank_load_ptr + rank).to(tl.int64)
         weight = tl.where(
             target_total > rank_load,
@@ -209,7 +222,7 @@ def _waterfill_select_kernel(
     chosen = src_rank_i32
     cumulative_weight = tl.zeros([BLOCK_SIZE], dtype=tl.int32)
     for rank in range(world_size):
-        present = ((candidate_mask >> rank) & 1) == 1
+        present = _is_candidate(candidate_words, word_idx, rank, ALLOW_ALL_RANKS)
         rank_load = tl.load(rank_load_ptr + rank).to(tl.int64)
         weight = tl.where(
             target_total > rank_load,
@@ -239,3 +252,13 @@ def _waterfill_select_kernel(
         tl.full([BLOCK_SIZE], -1, dtype=tl.int64),
     )
     tl.store(chosen_rank_ptr + token_idx, final_rank, mask=mask)
+
+
+@triton.jit
+def _is_candidate(candidate_words, word_idx, rank, ALLOW_ALL_RANKS: tl.constexpr):
+    """Whether ``rank`` is in each token's candidate set."""
+
+    if ALLOW_ALL_RANKS:
+        return tl.full([candidate_words.shape[1]], 1, dtype=tl.int1)
+    word = tl.sum(tl.where(word_idx[:, None] == rank // 32, candidate_words, 0), axis=0)
+    return ((word >> (rank % 32)) & 1) == 1
