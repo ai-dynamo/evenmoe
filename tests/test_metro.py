@@ -9,6 +9,7 @@ import torch
 from evenmoe import (
     MoELoadBalancer,
     PlacementSnapshot,
+    RoutingDecision,
     RoutingPipeline,
     RoutingRequest,
     RoutingStage,
@@ -345,6 +346,38 @@ def test_recommit_updates_tables_in_place():
 
     assert [t.data_ptr() for t in router._layer_state[0].tables.tensors()] == before
     assert router.route_tokens(request).routed_physical_topk_ids.tolist() == [[0, 4]]
+
+
+@pytest.mark.unit
+def test_recommit_reaches_metro_run_as_a_request_override():
+    class _Passthrough:
+        phase = MetroL2Router.phase
+
+        def route_tokens(self, request, policy=None):
+            return RoutingDecision(
+                routed_physical_topk_ids=request.logical_topk_ids,
+                topk_weights=request.topk_weights,
+            )
+
+    balancer = MoELoadBalancer(
+        placement_planners={},
+        routing_policies={"static": _Passthrough(), "metro": MetroL2Router(num_gpus=2)},
+        routing_pipeline="static",
+        collectives=_RecordingCollectives(torch.tensor([0.0, 0.0, 0.0, 1.0])),
+    )
+    balancer.on_placement_committed(_placement())
+    first = balancer.route_tokens(replace(_request([[0, 1], [2, -1]]), policies=("metro",)))
+    assert first.routed_physical_topk_ids.tolist() == [[0, 5], [2, -1]]
+
+    swapped = _placement(_SWAPPED_P2L, _SWAPPED_CANDIDATES)
+    balancer.on_placement_committed(swapped)
+    decision = balancer.route_tokens(
+        replace(_request([[0, 1], [2, -1]], placement=swapped), policies=("metro",))
+    )
+
+    # Slot 5 holds logical 0 under the new placement; routing logical 1 there
+    # would run its tokens through the wrong expert.
+    assert decision.routed_physical_topk_ids.tolist() == [[0, 4], [2, -1]]
 
 
 @pytest.mark.unit

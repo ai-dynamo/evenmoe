@@ -144,6 +144,25 @@ def test_placement_commit_notifies_active_policy_without_policy_name():
 
 
 @pytest.mark.unit
+def test_placement_commit_notifies_routers_outside_the_pipeline_once():
+    active = _PreparingRouter()
+    override = _PreparingRouter()
+    calls = []
+    override.prepare_layer = lambda placement: calls.append(placement)
+    mlb = MoELoadBalancer(
+        placement_planners={},
+        routing_policies={"lplb": active, "metro": override, "alias": override},
+        routing_pipeline="lplb",
+    )
+    placement = _placement()
+
+    mlb.on_placement_committed(placement)
+
+    assert active.seen is placement
+    assert calls == [placement]
+
+
+@pytest.mark.unit
 class TestApplicabilityIsThePolicysCall:
     """Which deployments a policy can act on is a property of the policy.
 
