@@ -3,7 +3,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import replace
 
 from evenmoe.core.l1 import _L1_DATA_VIEWS, PlacementPlanner
@@ -90,9 +90,8 @@ class MoELoadBalancer:
                 f"Routing pipeline {self._routing_pipeline.name!r} requires placement "
                 f"policy {required_placement!r}, not {configured_placement.name!r}."
             )
-        # TODO: Apply the same compatibility check to request-time overrides:
-        # PlacementRequest.policy against the configured L2 pipeline, and
-        # RoutingRequest.policies against the configured L1 policy.
+        # Request-time overrides get the same check: see
+        # ``_check_placement_override`` and ``_check_routing_overrides``.
         self._configured_placement_policy = configured_placement
         self._collectives = collectives
 
@@ -308,6 +307,8 @@ class MoELoadBalancer:
         policy = PlacementPolicyConfig.from_value(request.policy)
         if policy.is_disabled:
             policy = self._configured_placement_policy
+        else:
+            self._check_placement_override(policy.name)
         if policy.is_disabled:
             raise ValueError(
                 "Placement policy is disabled. The framework must skip the "
@@ -338,6 +339,8 @@ class MoELoadBalancer:
             if self._configured_placement_policy.is_disabled:
                 return None
             placement_policy = self._configured_placement_policy.name
+        else:
+            self._check_placement_override(placement_policy)
         initial_plan = getattr(self._placement_planner(placement_policy), "initial_plan", None)
         if initial_plan is None:
             return None
@@ -421,6 +424,45 @@ class MoELoadBalancer:
             raise TypeError("Logical-count AllReduce must return a torch.Tensor.")
         return reduced.view(ep_size, *local_count.shape)
 
+    def _check_placement_override(self, name: str) -> None:
+        """Reject a per-call L1 policy the configured L2 pipeline cannot run on.
+
+        The constructor applies the same check to the configured L1 policy.
+        Without it here, a pipeline such as ``ultraep`` could be handed an EPLB
+        plan: the plan carries no ``rank_quota_prefix``, and the UltraEP router
+        then sends every token to the first replica of its expert without any
+        error.
+        """
+
+        required = self._routing_pipeline.placement_policy
+        if required is not None and name != required:
+            raise ValueError(
+                f"Routing pipeline {self._routing_pipeline.name!r} requires placement "
+                f"policy {required!r}, not {name!r}."
+            )
+
+    def _check_routing_overrides(
+        self, policies: Sequence[RoutingPolicyConfig | str]
+    ) -> None:
+        """Reject per-call L2 policies whose required L1 policy is not configured.
+
+        A configuration without an L1 policy is left alone, as the constructor
+        leaves it: the constructor fills it in from the pipeline instead.
+        """
+
+        configured = self._configured_placement_policy
+        if configured.is_disabled:
+            return
+        for value in policies:
+            config = RoutingPolicyConfig.from_value(value)
+            spec = self._policy_spec(config)
+            required = None if spec is None else spec.required_placement
+            if required is not None and configured.name != required:
+                raise ValueError(
+                    f"Routing policy {config.name!r} requires placement policy "
+                    f"{required!r}, not the configured {configured.name!r}."
+                )
+
     def _placement_planner(self, name: str) -> PlacementPlanner:
         try:
             return self._placement_planners[name]
@@ -459,6 +501,8 @@ class MoELoadBalancer:
         executed: list[str] = []
         skipped: list[str] = []
 
+        if request.policies:
+            self._check_routing_overrides(request.policies)
         policy_values = request.policies or self._routing_pipeline.post_topk_policies
         for policy_value in policy_values:
             policy_config = RoutingPolicyConfig.from_value(policy_value)
