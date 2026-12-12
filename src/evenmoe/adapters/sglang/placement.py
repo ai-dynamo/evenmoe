@@ -108,6 +108,7 @@ def to_placement_request(
     algorithm: str | None = None,
     active_ranks: TensorLike | None = None,
     policy_metadata: dict[str, Any] | None = None,
+    num_nvl_ranks: int | None = None,
 ) -> PlacementRequest:
     """Translate SGLang-completed EPLB statistics into an EvenMoE request.
 
@@ -127,6 +128,14 @@ def to_placement_request(
     reads ``rank`` to build the current source rank's quota and
     ``num_nvl_ranks`` to describe its locality domain. Other policies leave
     it unset.
+
+    ``num_nvl_ranks`` is the number of EP ranks that share one NVLink domain.
+    Only ``ultraep`` reads it: its kernel solves each domain on its own and
+    keeps a domain's replicas on that domain's ranks. The domain follows the
+    NVLink topology, not the host count: on HGX it is the GPUs per host, while
+    on GB200/GB300 NVL72 every tray in the rack shares one domain, so
+    ``nnodes`` cannot stand in for it. Leave it unset to solve the whole EP
+    group as one domain, which is the policy's default.
     """
 
     if context is not None:
@@ -142,17 +151,17 @@ def to_placement_request(
         if algorithm is None:
             algorithm = _placement_policy_name(context)
         if policy_metadata is None and algorithm == "ultraep":
-            if layout["ep_size"] % context.parallel.nnodes != 0:
-                raise ValueError(
-                    "UltraEP requires the EP group to be evenly distributed "
-                    "across nodes."
-                )
-            policy_metadata = {
-                "rank": context.parallel.moe_ep_rank,
-                "num_nvl_ranks": layout["ep_size"] // context.parallel.nnodes,
-            }
+            policy_metadata = {"rank": context.parallel.moe_ep_rank}
     if num_physical_experts is None or num_local_physical_experts is None or num_nodes is None:
         raise ValueError("Placement requires a context or explicit expert and node counts.")
+    if algorithm == "ultraep" and num_nvl_ranks is not None:
+        ep_size = num_physical_experts // num_local_physical_experts
+        if num_nvl_ranks <= 0 or ep_size % num_nvl_ranks != 0:
+            raise ValueError(
+                "UltraEP requires num_nvl_ranks to evenly divide the EP group "
+                f"(got ep_size={ep_size}, num_nvl_ranks={num_nvl_ranks})."
+            )
+        policy_metadata = {**(policy_metadata or {}), "num_nvl_ranks": num_nvl_ranks}
 
     return PlacementRequest(
         stats=PlacementStats(logical_count=logical_count),
