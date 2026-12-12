@@ -72,11 +72,10 @@ def test_l1_request_carries_caller_rank_for_ultraep():
 
 
 @pytest.mark.unit
-@pytest.mark.parametrize("num_nodes,num_nvl_ranks", [(1, 4), (2, 2), (4, 1)])
-def test_l1_request_scopes_ultraep_to_one_node(num_nodes, num_nvl_ranks):
-    # UltraEP solves each NVLink domain on its own. The SGLang adapter sizes
-    # that domain as ep_size // nnodes; vLLM has to describe it the same way,
-    # or a multi-node group is solved as one domain spanning every node.
+@pytest.mark.parametrize("num_nodes", [1, 2, 4])
+def test_l1_request_takes_the_ultraep_domain_from_num_nvl_ranks(num_nodes):
+    # The NVLink domain follows the topology, not the host count: on GB200 NVL72
+    # four 4-GPU trays still share one domain, so num_nodes must not split it.
     request = to_placement_request(
         torch.ones(4, 1, 8),
         num_replicas=12,
@@ -85,12 +84,29 @@ def test_l1_request_scopes_ultraep_to_one_node(num_nodes, num_nvl_ranks):
         num_nodes=num_nodes,
         algorithm="ultraep",
         ep_rank=0,
+        num_nvl_ranks=2,
     )
-    assert request.policy.metadata["num_nvl_ranks"] == num_nvl_ranks
+    assert request.policy.metadata["num_nvl_ranks"] == 2
 
 
 @pytest.mark.unit
-def test_l1_request_reaches_the_ultraep_solve_with_the_node_domain():
+def test_l1_request_leaves_ultraep_on_one_domain_by_default():
+    # Without an explicit domain the whole EP group is one domain, even when it
+    # spans several hosts (an NVL72 rack).
+    request = to_placement_request(
+        torch.ones(4, 1, 8),
+        num_replicas=12,
+        num_ranks=4,
+        num_groups=1,
+        num_nodes=4,
+        algorithm="ultraep",
+        ep_rank=0,
+    )
+    assert "num_nvl_ranks" not in request.policy.metadata
+
+
+@pytest.mark.unit
+def test_l1_request_reaches_the_ultraep_solve_with_the_given_domain():
     from evenmoe.kernels.ultraep.config import UltraEPPlacementTuning
     from evenmoe.policies.l1.ultraep import UltraEPPlacementPolicy
 
@@ -104,9 +120,10 @@ def test_l1_request_reaches_the_ultraep_solve_with_the_node_domain():
         num_replicas=12,
         num_ranks=4,
         num_groups=1,
-        num_nodes=2,
+        num_nodes=1,
         algorithm="ultraep",
         ep_rank=1,
+        num_nvl_ranks=2,
     )
     backend = _Recorder()
     tuning = UltraEPPlacementTuning(
@@ -122,15 +139,17 @@ def test_l1_request_reaches_the_ultraep_solve_with_the_node_domain():
 
 
 @pytest.mark.unit
-def test_l1_request_rejects_ultraep_split_unevenly_across_nodes():
-    with pytest.raises(ValueError, match="evenly distributed across nodes"):
+@pytest.mark.parametrize("num_nvl_ranks", [0, 4])
+def test_l1_request_rejects_an_ultraep_domain_that_does_not_divide_the_group(num_nvl_ranks):
+    with pytest.raises(ValueError, match="evenly divide the EP group"):
         to_placement_request(
             torch.ones(6, 1, 6),
             num_replicas=12,
             num_ranks=6,
             num_groups=1,
-            num_nodes=4,
+            num_nodes=1,
             algorithm="ultraep",
+            num_nvl_ranks=num_nvl_ranks,
         )
 
 
@@ -143,6 +162,7 @@ def test_l1_request_leaves_other_policies_without_a_domain():
         num_groups=1,
         num_nodes=2,
         algorithm="deepseek_hierarchical",
+        num_nvl_ranks=2,
     )
     assert "num_nvl_ranks" not in request.policy.metadata
 

@@ -42,6 +42,7 @@ def to_placement_request(
     old_physical_to_logical_map: TensorLike | None = None,
     active_ranks: TensorLike | None = None,
     ep_rank: int | None = None,
+    num_nvl_ranks: int | None = None,
 ) -> PlacementRequest:
     """Translate vLLM's ``AbstractEplbPolicy.rebalance_experts`` arguments.
 
@@ -72,10 +73,14 @@ def to_placement_request(
     once per rank rather than once globally, and rejects an out-of-range
     value).  Every other EvenMoE policy ignores it, so it is safe to leave unset.
 
-    For ``ultraep``, ``num_nodes`` also sets ``policy.metadata["num_nvl_ranks"]``
-    to ``num_ranks // num_nodes``, the same locality domain the SGLang adapter
-    derives from ``nnodes``: the solve keeps each NVLink domain's replicas
-    within that domain, and without it the whole EP group is treated as one.
+    ``num_nvl_ranks`` is the number of EP ranks that share one NVLink domain.
+    Only ``ultraep`` reads it (as ``policy.metadata["num_nvl_ranks"]``): its
+    kernel solves each domain on its own and keeps a domain's replicas on that
+    domain's ranks.  The domain follows the NVLink topology, not the host
+    count: on HGX it is the GPUs per host, while on GB200/GB300 NVL72 every
+    tray in the rack shares one domain, so ``num_nodes`` (vLLM's host count)
+    cannot stand in for it.  Leave it unset to solve the whole EP group as one
+    domain, which is the policy's default.
     """
 
     if num_ranks <= 0:
@@ -93,13 +98,13 @@ def to_placement_request(
     policy_metadata: dict[str, Any] = {}
     if ep_rank is not None:
         policy_metadata["rank"] = ep_rank
-    if algorithm == "ultraep":
-        if num_nodes <= 0 or num_ranks % num_nodes != 0:
+    if algorithm == "ultraep" and num_nvl_ranks is not None:
+        if num_nvl_ranks <= 0 or num_ranks % num_nvl_ranks != 0:
             raise ValueError(
-                "UltraEP requires the EP group to be evenly distributed across nodes "
-                f"(got num_ranks={num_ranks}, num_nodes={num_nodes})."
+                "UltraEP requires num_nvl_ranks to evenly divide the EP group "
+                f"(got num_ranks={num_ranks}, num_nvl_ranks={num_nvl_ranks})."
             )
-        policy_metadata["num_nvl_ranks"] = num_ranks // num_nodes
+        policy_metadata["num_nvl_ranks"] = num_nvl_ranks
 
     return PlacementRequest(
         stats=PlacementStats(logical_count=logical_count),
