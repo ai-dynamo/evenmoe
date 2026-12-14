@@ -105,6 +105,7 @@ def resolve_auto_policy(
     if (
         deployment is not None
         and deployment.num_redundant_experts == 0
+        and deployment.a2a_backend != "none"
         and "static" in registry.physical_routers
     ):
         physical_name = "static"

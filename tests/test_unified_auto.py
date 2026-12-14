@@ -453,3 +453,84 @@ def test_vllm_adapter_to_deployment_config_selects_standard_eplb_and_waterfill()
     selection = resolve_auto_policy(deployment)
     assert selection.placement_policy == "auto"
     assert selection.routing_pipeline.name == "local_waterfill+waterfill"
+
+
+def test_standard_ep_a2a_none_auto_resolution_and_rank_invariant_local_waterfill():
+    # Standard EP (AllGather + ReduceScatter, a2a_backend="none"):
+    # - with redundancy: auto resolves to adaptive + local_waterfill (no shared-expert waterfill)
+    # - without redundancy: auto resolves to rank-invariant dynamic, never rank-dependent static
+    with_red = resolve_auto_policy(
+        ExpertDeploymentConfig(
+            num_redundant_experts=32,
+            ep_size=8,
+            routes_shared_expert=True,
+            a2a_backend="none",
+            supports_committed_placement=True,
+        )
+    )
+    assert with_red.placement_policy == "adaptive"
+    assert with_red.routing_pipeline.name == "local_waterfill"
+
+    no_red = resolve_auto_policy(
+        ExpertDeploymentConfig(
+            num_redundant_experts=0,
+            ep_size=8,
+            routes_shared_expert=False,
+            a2a_backend="none",
+            supports_committed_placement=True,
+        )
+    )
+    assert no_red.placement_policy == "adaptive"
+    assert no_red.routing_pipeline.name == "dynamic"
+
+    # SGLang adapter preserves a2a_backend="none" in to_load_balancer_kwargs
+    ctx = _sglang_ctx(
+        mlb_algorithm="auto",
+        eplb_algorithm="auto",
+        num_redundant=2,
+        a2a_backend="none",
+    )
+    kwargs = to_load_balancer_kwargs(ctx)
+    assert kwargs["a2a_backend"] == "none"
+
+    # Generic LocalWaterfillL2Router path is bit-for-bit rank-invariant under a2a_backend="none"
+    snap = PlacementSnapshot(
+        layer_id=0,
+        num_logical_experts=4,
+        num_physical_experts=8,
+        ep_size=4,
+        num_local_physical_experts=2,
+        physical_to_logical_map=torch.tensor([0, 1, 0, 2, 1, 3, 0, 2]),
+        logical_to_physical_candidates=torch.tensor(
+            [[0, 2, 6], [1, 4, -1], [3, 7, -1], [5, -1, -1]]
+        ),
+        logical_to_physical_count=torch.tensor([3, 2, 2, 1]),
+        default_physical_for_logical=torch.tensor([0, 1, 3, 5]),
+    )
+    batch = torch.tensor([[0, 1], [0, 2], [1, 2], [0, 3]] * 32, dtype=torch.int64)
+    weights = torch.full((batch.shape[0], 2), 0.5)
+    outputs = []
+    for rank in (0, 1, 2, 3):
+        mlb = MoELoadBalancer.from_algorithm(
+            "local_waterfill",
+            ep_size=4,
+            source_rank=rank,
+            experts_per_rank=2,
+            a2a_backend="none",
+        )
+        router = mlb._routing_policies["local_waterfill"]
+        assert router.source_rank == -1
+        assert router.rank_seed == 0
+        assert router.local_affinity == 0.0
+        decision = mlb.route_tokens(
+            RoutingRequest(
+                layer_id=0,
+                logical_topk_ids=batch,
+                topk_weights=weights,
+                placement=snap,
+                stage=RoutingStage.PREFILL,
+            )
+        )
+        outputs.append(decision.routed_physical_topk_ids)
+    for rank in (1, 2, 3):
+        assert torch.equal(outputs[0], outputs[rank])

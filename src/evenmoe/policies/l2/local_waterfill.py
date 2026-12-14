@@ -618,7 +618,9 @@ class LocalWaterfillL2Router(TokenRouter):
 
 
 def _build_router(context: RouterBuildContext) -> LocalWaterfillL2Router:
-    is_megamoe = context.options.get("a2a_backend") == A2A_MEGAMOE
+    a2a_backend = context.options.get("a2a_backend")
+    is_megamoe = a2a_backend == A2A_MEGAMOE
+    rank_invariant = a2a_backend == "none"
     collectives = context.options.get("ep_collectives")
     p2p_env = os.environ.get("EVENMOE_AUTO_P2P_TILE_WF", "0")
     use_p2p = is_megamoe and (p2p_env == "1")
@@ -626,9 +628,13 @@ def _build_router(context: RouterBuildContext) -> LocalWaterfillL2Router:
         num_gpus=context.ep_size,
         min_tokens=1 if is_megamoe else DEFAULT_MIN_TOKENS,
         passes=0 if is_megamoe else DEFAULT_PASSES,
-        local_affinity=1.0 if is_megamoe else DEFAULT_LOCAL_AFFINITY,
-        source_rank=context.source_rank,
-        rank_seed=context.source_rank * 2654435761,
+        local_affinity=(
+            0.0
+            if rank_invariant
+            else (1.0 if is_megamoe else DEFAULT_LOCAL_AFFINITY)
+        ),
+        source_rank=-1 if rank_invariant else context.source_rank,
+        rank_seed=0 if rank_invariant else context.source_rank * 2654435761,
         process_group=getattr(collectives, "device_group", None),
         p2p_tile_wf=use_p2p,
     )

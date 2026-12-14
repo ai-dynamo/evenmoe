@@ -84,6 +84,17 @@ class _SGLangCollectives:
         return output
 
 
+def _deployment_a2a_backend(raw_a2a: str | None) -> str | None:
+    """Resolve SGLang's ``moe_a2a_backend`` while preserving unrecognized names."""
+
+    if raw_a2a is None:
+        return None
+    mapped = a2a_backend_from_sglang(raw_a2a)
+    # Preserve unrecognized backend names (for example ``"none"`` or
+    # ``"deepep_v2"``) so policies and auto know the backend is not DeepEP/MegaMoE.
+    return mapped if mapped is not None else raw_a2a
+
+
 def to_deployment_config(
     context: RuntimeContext, *, routes_shared_expert: bool
 ) -> ExpertDeploymentConfig:
@@ -98,12 +109,7 @@ def to_deployment_config(
 
     moe = context.config_bag("exec").moe
     model_info = context.resources.mlb_model_info
-    raw_a2a = getattr(moe, "moe_a2a_backend", None)
-    a2a_backend = a2a_backend_from_sglang(raw_a2a) if raw_a2a is not None else None
-    if raw_a2a is not None and a2a_backend is None:
-        # Preserve unrecognized backend names (for example ``"none"`` or
-        # ``"deepep_v2"``) so auto knows the backend is not DeepEP/MegaMoE.
-        a2a_backend = raw_a2a
+    a2a_backend = _deployment_a2a_backend(getattr(moe, "moe_a2a_backend", None))
     concurrent = bool(
         getattr(moe, "enable_two_batch_overlap", False)
         or getattr(moe, "enable_single_batch_overlap", False)
@@ -162,7 +168,7 @@ def to_load_balancer_kwargs(context: RuntimeContext) -> dict:
         "source_rank": context.parallel.moe_ep_rank,
         "experts_per_rank": layout["num_local_physical_experts"],
         "collectives": _SGLangCollectives(context),
-        "a2a_backend": a2a_backend_from_sglang(getattr(moe, "moe_a2a_backend", None)),
+        "a2a_backend": _deployment_a2a_backend(getattr(moe, "moe_a2a_backend", None)),
     }
 
 
