@@ -840,3 +840,36 @@ class TestTheDrawIsPartOfTheDecision:
         for token in range(tokens):
             expected = ((token * KNUTH_MULTIPLIER) & 0xFFFFFFFF) / 4294967296.0
             assert abs(float(draw[token * topk]) - expected) < 1e-6
+
+    def test_a_shorter_draw_is_a_prefix_of_a_longer_one(self):
+        """A slot's draw depends on its index alone, not on the batch size."""
+        from evenmoe.kernels.ops.replica_draw import uniform_draw
+
+        topk = 4
+        longest = uniform_draw(37 * topk, topk, "cpu").clone()
+        for tokens in (1, 2, 5, 16, 37):
+            draw = uniform_draw(tokens * topk, topk, "cpu")
+            assert draw.shape == (tokens * topk,)
+            assert draw.is_contiguous()
+            assert torch.equal(draw, longest[: tokens * topk])
+
+    def test_a_repeated_size_reuses_the_same_memory(self):
+        """A CUDA graph captured on one draw replays against its address."""
+        from evenmoe.kernels.ops.replica_draw import uniform_draw
+
+        first = uniform_draw(24, 8, "cpu")
+        uniform_draw(4000, 8, "cpu")
+        assert uniform_draw(24, 8, "cpu").data_ptr() == first.data_ptr()
+
+    def test_cached_draws_stay_bounded_across_batch_sizes(self, monkeypatch):
+        """Eager batches see every token count; the cache must not keep one each."""
+        from evenmoe.kernels.ops import replica_draw
+
+        monkeypatch.setattr(replica_draw, "_CACHE", {})
+        topk = 8
+        max_tokens = 1024
+        for tokens in range(1, max_tokens + 1):
+            replica_draw.uniform_draw(tokens * topk, topk, "cpu")
+
+        held = sum(draw.numel() for draw in replica_draw._CACHE.values())
+        assert held <= 4 * max_tokens * topk

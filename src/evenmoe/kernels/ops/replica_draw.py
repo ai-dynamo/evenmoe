@@ -37,22 +37,34 @@ def token_hash(token_idx):
             * KNUTH_MULTIPLIER) & 0xFFFFFFFF
 
 
+def _draw_capacity(n: int) -> int:
+    """The power of two that holds ``n`` draws."""
+
+    return 1 if n <= 1 else 1 << (n - 1).bit_length()
+
+
 def uniform_draw(n: int, topk: int, device) -> torch.Tensor:
     """``n`` draws in ``[0, 1)``, one per routed slot, constant within a token.
 
-    Cached by shape: it depends on nothing else, and rebuilding it every
-    forward costs more than the dispatch it feeds.
+    Cached: it depends on nothing but the slot index, and rebuilding it every
+    forward costs more than the dispatch it feeds. A slot's draw does not
+    depend on ``n``, so every ``n`` up to a power of two is a prefix of one
+    buffer. Keying the cache by that capacity rather than by ``n`` keeps one
+    buffer per power of two, instead of one per distinct token count, which
+    eager batches produce without bound. Buffers are never dropped, so a view
+    a captured CUDA graph reads stays valid.
     """
     import torch
 
-    key = (n, topk, str(device))
+    capacity = _draw_capacity(n)
+    key = (capacity, topk, str(device))
     draw = _CACHE.get(key)
     if draw is None:
-        slot = torch.arange(n, device=device, dtype=torch.int64)
+        slot = torch.arange(capacity, device=device, dtype=torch.int64)
         hashed = (slot // max(topk, 1) * KNUTH_MULTIPLIER) & 0xFFFFFFFF
         draw = (hashed.to(torch.float32) / _UINT32).contiguous()
         _CACHE[key] = draw
-    return draw
+    return draw[:n]
 
 
 def replica_index(shape, topk: int, counts, device) -> torch.Tensor:
