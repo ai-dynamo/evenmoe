@@ -22,6 +22,7 @@ _DATA_VIEWS = (None, "local", "global")
 
 A2A_DEEPEP = "deepep"
 A2A_MEGAMOE = "megamoe"
+A2A_FLASHINFER_MEGAMOE = "flashinfer_megamoe"
 """EvenMoE's names for A2A dispatch backends, as ``supported_a2a_backends`` uses
 them. They are not framework flag values: each framework adapter translates its
 own backend names (``a2a_backend_from_sglang``, ``a2a_backend_from_vllm``)."""
