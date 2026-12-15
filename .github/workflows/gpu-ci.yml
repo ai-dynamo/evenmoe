@@ -79,8 +79,8 @@ jobs:
     name: CUDA kernel tests
     needs: [changed-files]
     if: needs.changed-files.outputs.gpu == 'true'
-    # Single-GPU tester pool shared with ai-dynamo/dynamo (see its pr.yaml).
-    runs-on: prod-tester-amd-gpu-v2
+    # Match the shared single-GPU labels in ai-dynamo/dynamo (PR #17986).
+    runs-on: [gpu-1, amd64, runner-version-v1, gpu-generic, us-west-2]
     timeout-minutes: 45
     container:
       # torch>=2.5 is required; 25.01 ships torch 2.6.
@@ -102,6 +102,7 @@ jobs:
       # A venv layered on the image's site-packages reuses its torch and works
       # whatever uid the job runs as.
       - name: Install project
+        shell: bash
         run: |
           set -euo pipefail
           python -m venv --system-site-packages "$HOME/.venv"
@@ -109,6 +110,15 @@ jobs:
           "$HOME/.venv/bin/python" -m pip install --upgrade pip
           "$HOME/.venv/bin/python" -m pip install pytest pytest-cov pytest-timeout
           "$HOME/.venv/bin/python" -m pip install -e .
+
+      - &check-cuda
+        name: Verify CUDA is available to PyTorch
+        id: check_cuda
+        shell: python
+        run: |
+          import torch
+          if not torch.cuda.is_available():
+              raise SystemExit("GPU tests require CUDA, but torch.cuda.is_available() returned False")
 
       - name: Run CUDA kernel tests
         run: |
@@ -134,7 +144,7 @@ jobs:
     name: Integration tests
     needs: [changed-files]
     if: needs.changed-files.outputs.gpu == 'true'
-    runs-on: prod-tester-amd-gpu-v2
+    runs-on: [gpu-1, amd64, runner-version-v1, gpu-generic, us-west-2]
     timeout-minutes: 60
     container:
       image: nvcr.io/nvidia/pytorch:25.01-py3
@@ -150,6 +160,7 @@ jobs:
         run: nvidia-smi
 
       - name: Install project
+        shell: bash
         run: |
           set -euo pipefail
           python -m venv --system-site-packages "$HOME/.venv"
@@ -157,6 +168,8 @@ jobs:
           "$HOME/.venv/bin/python" -m pip install --upgrade pip
           "$HOME/.venv/bin/python" -m pip install pytest pytest-cov pytest-timeout
           "$HOME/.venv/bin/python" -m pip install -e .
+
+      - *check-cuda
 
       - name: Run integration tests
         run: |
@@ -171,7 +184,7 @@ jobs:
       # L1 placement -> commit -> L2 routing at DeepSeek-V3 scale. The first
       # LPLB case NVRTC-compiles its LP shape set, hence the longer timeout.
       - name: Run end-to-end pipeline tests
-        if: ${{ !cancelled() }}
+        if: ${{ !cancelled() && steps.check_cuda.outcome == 'success' }}
         run: |
           python -m pytest tests/test_e2e_pipeline.py \
                            -v -s -rs --tb=short --timeout=600 \
