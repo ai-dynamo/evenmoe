@@ -184,7 +184,7 @@ LPLB requires redundant replicas (`--ep-num-redundant-experts > 0`) and a record
 Grouped GEMM processes whole tiles. To place shared-expert rows by tile count during decode, set `EVENMOE_WATERFILL_TILE_ROWS` to the kernel's `BLOCK_M` (e.g. 64 for DeepGEMM on SM90). Policy metadata `tile_rows` overrides the environment. The default `1` keeps row-level Waterfill.
 
 - Use up to 32 EP ranks on one SM80+ host with NVLink P2P and no two-batch overlap. Cross-host groups fall back to local row-level routing even within one NVLink domain.
-- **DeepEP** exchanges per-expert counts on every call. Idle ranks must participate with an empty batch. This cost about 3% of prefill throughput on 8 × H20 with DeepSeek-V3 FP8, DeepEP normal and GSM8K/MMLU prompts.
+- **DeepEP** requires every rank to join each exchange, including idle ranks with an empty batch. Only decode ranks count expert assignments. A nonempty prefill batch keeps decode rows local for that call.
 - **MegaMoE** exchanges only during decode CUDA graph replay. All ranks must replay the same graph together.
 - On either backend, a missed exchange times out and keeps rows local. Eight consecutive misses disable exchange.
 - Tile mode rejects `enabled_stages` at setup and in `RoutingRequest.policies`. Other stages, eager MegaMoE, missing P2P and combinations with LPLB, UltraEP or METRO use local row-level routing. `WATERFILL_CANDIDATES` still applies to that fallback. The tile plan ignores it and `WATERFILL_LOAD_VIEW`.

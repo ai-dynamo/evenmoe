@@ -1,7 +1,11 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
-"""Host mirror of Waterfill's tile-mode kernels (csrc/tile_waterfill.cuh), bit-exact, for the tests."""
+"""CPU reference for tile Waterfill and a single-device P2P test harness."""
+
+from bisect import bisect_right
+from itertools import accumulate
+from typing import NamedTuple
 
 import torch
 
@@ -13,7 +17,6 @@ R, PER, K = 8, 32, 8
 P = R * PER
 TILES = (1, 8, 16, 24, 32, 64, 128)
 COST_LIMIT = 1 << 25
-ROW_WEIGHT4 = 6  # 4 * rho, rho = 1.5
 
 
 def snapshot(ranks, device):
@@ -40,13 +43,9 @@ def count_rows(physical_ids, num_physical, token_count, keep_local=False):
 
     ids = physical_ids.detach().cpu().to(torch.int64)
     ids = ids if ids.dim() == 2 else ids.reshape(-1, 1)
-    if token_count is None:
-        nv = ids.shape[0]
-    elif isinstance(token_count, torch.Tensor):
-        nv = int(token_count.reshape(-1)[0]) if token_count.numel() else ids.shape[0]
-    else:
-        nv = int(token_count)
-    nv = max(0, min(nv, ids.shape[0]))
+    if isinstance(token_count, torch.Tensor):
+        token_count = token_count.flatten()[0] if token_count.numel() else None
+    nv = len(ids) if token_count is None else max(0, min(int(token_count), len(ids)))
     flat = ids[:nv].reshape(-1)
     flat = flat[(flat >= 0) & (flat < num_physical)]
     out = torch.zeros(payload_width(num_physical), dtype=torch.int32)
@@ -56,58 +55,57 @@ def count_rows(physical_ids, num_physical, token_count, keep_local=False):
     return out
 
 
-def plan(gathered, *, num_physical, num_local_physical, tile, status=0):
-    """Plan ``[5, R]`` int32: quota, nv, routed tiles, routed rows, keep-local (every rank computes the same)."""
+class Plan(NamedTuple):
+    quota: list[int]
+    tokens: list[int]
+    routed_tiles: list[int]
+    local: bool
 
-    g = gathered.detach().cpu().to(torch.int64)
-    ranks, per = g.shape[0], int(num_local_physical)
-    assert num_physical == ranks * per
-    nv = g[:, num_physical].tolist()
-    flagged = any(n > 0 and f != 0 for n, f in zip(nv, g[:, num_physical + 1].tolist()))
-    totals = g[:, :num_physical].sum(0).reshape(ranks, per)
-    tiles = (-(-totals // tile)).sum(1).tolist()
-    rows = totals.sum(1).tolist()
-    routed_tiles, routed_rows = list(tiles), list(rows)
+
+def plan(gathered, tile, num_physical=P, *, status=0):
+    """Award shared tiles in order of capacity, cost and destination rank."""
+    g = gathered.cpu().long()
+    ranks = len(g)
+    tokens = g[:, num_physical].tolist()
+    veto = any(n and flag for n, flag in zip(tokens, g[:, num_physical + 1].tolist()))
+    loads = g[:, :num_physical].sum(0).reshape(ranks, -1)
+    tiles = ((loads + tile - 1) // tile).sum(1).tolist()
+    rows = loads.sum(1).tolist()
+    routed_tiles = tiles.copy()
     max_tiles, max_rows = max(tiles), max(rows)
-    num_full, rem = divmod(sum(nv), tile)
-    wt, wr = 4 * tile, ROW_WEIGHT4
-    inc = wt + tile * wr
-    cost = [wt * tiles[r] + wr * rows[r] for r in range(ranks)]
-    local = status != 0 or flagged or any(c + (num_full + 1) * inc >= COST_LIMIT or n < 0 for c, n in zip(cost, nv))
-    if local:
-        quota = list(nv)
-    else:
-        quota = [0] * ranks
-        for q in [tile] * num_full + ([rem] if rem else []):
+    total = sum(tokens)
+    cost = [4 * tile * t + 6 * n for t, n in zip(tiles, rows)]
+    step = 10 * tile
+    if status or veto or min(tokens) < 0 or max(cost) + (total // tile + 1) * step >= COST_LIMIT:
+        return Plan(tokens.copy(), tokens, routed_tiles, True)
 
-            def key(r, q=q):
-                cls = 0 if tiles[r] + 1 <= max_tiles and rows[r] + q <= max_rows else 1 if tiles[r] + 1 <= max_tiles else 2
-                return (cls, cost[r], r)
+    quota = [0] * ranks
+    for start in range(0, total, tile):
+        take = min(tile, total - start)
 
-            r = min(range(ranks), key=key)
-            quota[r] += q
-            cost[r] += inc
-            tiles[r] += 1
-            rows[r] += q
-    return torch.tensor([quota, nv, routed_tiles, routed_rows, [int(local)] * ranks], dtype=torch.int32)
+        def priority(r, take=take):
+            capacity = 2 if tiles[r] >= max_tiles else int(rows[r] + take > max_rows)
+            return capacity, cost[r], r
+
+        r = min(range(ranks), key=priority)
+        quota[r] += take
+        cost[r] += step
+        tiles[r] += 1
+        rows[r] += take
+    return Plan(quota, tokens, routed_tiles, False)
 
 
-def assign(plan_tensor, rank, num_tokens):
-    """Destination rank of each of this rank's ``num_tokens`` shared rows (-1 past nv).
-
-    All shared rows of all ranks, interleaved round-robin by source rank, cut
-    into the quotas in rank order; every row stays local if the plan says so
-    (a failed exchange, a keep-local flag, a cost overflow).
-    """
-
-    p = plan_tensor.detach().cpu().to(torch.int64)
-    local_only = bool(p[4, 0])
-    quota, nv = p[0].tolist(), p[1].tolist()
+def assign(plan, rank, num_tokens):
+    """Interleave rows by source, cut at quota boundaries and mark padding with -1."""
     out = torch.full((num_tokens,), -1, dtype=torch.int64)
-    quota_end = torch.tensor([0, *torch.tensor(quota).cumsum(0).tolist()])
-    for i in range(min(nv[rank], num_tokens)):
-        position = sum(min(n, i) for n in nv) + sum(1 for t in range(rank) if nv[t] > i)
-        out[i] = rank if local_only else int(torch.searchsorted(quota_end, position, right=True)) - 1
+    valid = min(plan.tokens[rank], num_tokens)
+    if plan.local:
+        out[:valid] = rank
+        return out
+    ends = list(accumulate(plan.quota))
+    for i in range(valid):
+        position = sum(min(n, i) for n in plan.tokens) + sum(n > i for n in plan.tokens[:rank])
+        out[i] = bisect_right(ends, position)
     return out
 
 

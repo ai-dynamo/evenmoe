@@ -45,7 +45,7 @@ def nv_for(step, rank, ranks):
 
 
 def expected(rows, me, tile, size):
-    plan = ref.plan(rows.cpu(), num_physical=len(rows) * PER, num_local_physical=PER, tile=tile)
+    plan = ref.plan(rows, tile, num_physical=len(rows) * PER)
     return ref.assign(plan, me, size)
 
 

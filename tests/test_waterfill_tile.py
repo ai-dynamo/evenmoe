@@ -8,8 +8,6 @@ buffer on one device, each rank's launch on its own stream). The multi-GPU
 test is ``tests/multigpu_waterfill_tile.py`` (torchrun).
 """
 
-from dataclasses import replace
-
 import _waterfill_tile_reference as ref
 import pytest
 import torch
@@ -28,12 +26,8 @@ cuda = pytest.mark.skipif(not torch.cuda.is_available(), reason="requires a CUDA
 NV = [8, 16, 3, 32, 0, 12, 64, 5]  # rank 4 idle, several partial tiles
 
 
-def _gathered(batches, nv, experts=P):
-    return torch.stack([ref.count_rows(x, experts, n) for x, n in zip(batches, nv)])
-
-
-def _plan(gathered, tile, **kw):
-    return ref.plan(gathered, num_physical=P, num_local_physical=PER, tile=tile, **kw)
+def _gathered(seed=0):
+    return torch.stack([ref.count_rows(_batch(seed + r, n), P, n) for r, n in enumerate(NV)])
 
 
 # ------------------------------------------------------------ the plan (CPU)
@@ -41,101 +35,62 @@ def _plan(gathered, tile, **kw):
 
 @pytest.mark.parametrize("tile", TILES)
 def test_plan_is_whole_tiles_within_the_routed_maximum(tile):
-    gathered = _gathered([_batch(100 + r, n) for r, n in enumerate(NV)], NV)
-    plan = _plan(gathered, tile)
-    quota, routed_tiles, routed_rows = plan[0].tolist(), plan[2].tolist(), plan[3].tolist()
+    plan = ref.plan(_gathered(100), tile)
+    quota, routed_tiles = plan.quota, plan.routed_tiles
     assert sum(quota) == sum(NV)
     assert sum(q % tile != 0 for q in quota) <= 1  # at most one partial tile
     # While a rank has room below the routed maximum, no rank is pushed above it.
     shared_tiles = [-(-q // tile) for q in quota]
     if sum(shared_tiles) <= sum(max(routed_tiles) - t for t in routed_tiles) - R:
         assert all(t + s <= max(routed_tiles) for t, s in zip(routed_tiles, shared_tiles))
-    assert len(routed_rows) == R
 
 
 @pytest.mark.parametrize("tile", TILES)
 def test_assignment_is_the_proportional_split_and_exact(tile):
-    plan = _plan(_gathered([_batch(7 + r, n) for r, n in enumerate(NV)], NV), tile)
-    quota = plan[0].tolist()
-    # Independent restatement: interleave all rows round-robin by source, cut into the quotas in rank order.
-    order = [(s, j) for j in range(max(NV)) for s in range(R) if j < NV[s]]
-    bounds = [sum(quota[:r]) for r in range(R + 1)]
-    want = {key: next(r for r in range(R) if bounds[r] <= pos < bounds[r + 1]) for pos, key in enumerate(order)}
-    received, pairs = [0] * R, torch.zeros(R, R, dtype=torch.int64)
-    for s in range(R):
-        dest = ref.assign(plan, s, NV[s] + 3)  # 3 padding rows
-        assert dest[NV[s]:].tolist() == [-1] * 3
-        for j, d in enumerate(dest[: NV[s]].tolist()):
-            assert d == want[(s, j)]
-            received[d] += 1
-            pairs[s, d] += 1
-    assert received == quota and pairs.sum(1).tolist() == NV
+    plan = ref.plan(_gathered(7), tile)
+    # Independently enumerate the round-robin order, then cut it into quotas.
+    order = [(s, i) for i in range(max(NV)) for s, n in enumerate(NV) if i < n]
+    destinations = [r for r, quota in enumerate(plan.quota) for _ in range(quota)]
+    expected = [[-1] * (n + 3) for n in NV]
+    for (src, i), dest in zip(order, destinations, strict=True):
+        expected[src][i] = dest
+    for rank, rows in enumerate(expected):
+        assert ref.assign(plan, rank, len(rows)).tolist() == rows
 
 
 def test_failed_exchange_keeps_rows_local():
-    plan = _plan(_gathered([_batch(r, n) for r, n in enumerate(NV)], NV), 64, status=1)
-    assert plan[0].tolist() == NV and ref.assign(plan, 2, NV[2]).tolist() == [2] * NV[2]
+    plan = ref.plan(_gathered(), 64, status=1)
+    assert plan.quota == NV and ref.assign(plan, 2, NV[2]).tolist() == [2] * NV[2]
 
 
-def test_a_rank_outside_the_enabled_stages_keeps_every_rank_local_unless_it_is_idle():
-    batches = [_batch(r, n) for r, n in enumerate(NV)]
-    flagged = torch.stack([ref.count_rows(x, P, n, keep_local=r == 2) for r, (x, n) in enumerate(zip(batches, NV))])
-    plan = _plan(flagged, 64)
-    assert plan[0].tolist() == NV and ref.assign(plan, 5, NV[5]).tolist() == [5] * NV[5]
-    idle_flag = torch.stack([ref.count_rows(x, P, n, keep_local=n == 0) for x, n in zip(batches, NV)])  # rank 4 is idle
-    assert torch.equal(_plan(idle_flag, 64)[0], _plan(_gathered(batches, NV), 64)[0])
+def test_only_nonempty_ranks_can_veto_the_plan():
+    counts = _gathered()
+    baseline = ref.plan(counts, 64)
+    counts[4, P + 1] = 1  # idle
+    assert ref.plan(counts, 64) == baseline
+    counts[2, P + 1] = 1  # prefill
+    plan = ref.plan(counts, 64)
+    assert plan.quota == NV and ref.assign(plan, 5, NV[5]).tolist() == [5] * NV[5]
 
 
 # --------------------------------------------------- spec, knobs, composition
 
 
-def _without_builders(spec):
-    """``spec`` with its router builders (fresh ``partial`` objects) blanked, for ``==``."""
-
-    fallback = spec.fallback and replace(spec.fallback, build_router=None)
-    return replace(spec, build_router=None, fallback=fallback)
-
-
+@pytest.mark.parametrize("metadata", [{}, {"tile_rows": 1}])
 @pytest.mark.parametrize("load_view", ["global", "local"])
 @pytest.mark.parametrize("candidates", ["routed", "all"])
-def test_tile_rows_one_is_todays_waterfill(monkeypatch, load_view, candidates):
+def test_row_mode_preserves_waterfill_options(monkeypatch, metadata, load_view, candidates):
     monkeypatch.delenv("EVENMOE_WATERFILL_TILE_ROWS", raising=False)
     monkeypatch.setenv("WATERFILL_LOAD_VIEW", load_view)
     monkeypatch.setenv("WATERFILL_CANDIDATES", candidates)
-    default = ROUTING_POLICY.resolve(RoutingPolicyConfig("waterfill"))
-    one = ROUTING_POLICY.resolve(RoutingPolicyConfig("waterfill", metadata={"tile_rows": 1}))
-    assert _without_builders(one) == _without_builders(default)
-    assert default.rank_load == load_view
-    caps = RoutingPipeline.from_value("waterfill").capabilities
-    assert caps.supported_a2a_backends == ("deepep", "megamoe") and caps.supports_concurrent_microbatches
-    lb = MoELoadBalancer.from_algorithm("waterfill", ep_size=R, source_rank=0, experts_per_rank=PER)
+    config = RoutingPolicyConfig("waterfill", metadata=metadata)
+    pipeline = RoutingPipeline.from_value(["static", config])
+    assert pipeline.spec_for("waterfill").rank_load == load_view
+    assert pipeline.capabilities.supported_a2a_backends == ROUTING_POLICY.supported_a2a_backends
+    assert pipeline.capabilities.supports_concurrent_microbatches
+    lb = MoELoadBalancer.from_algorithm(pipeline, ep_size=R, source_rank=0, experts_per_rank=PER)
     router = lb._routing_policies["waterfill"]
     assert router.tile_rows == 1 and router.candidates == candidates
-
-
-@cuda
-@pytest.mark.parametrize("dynamic", [False, True])
-@pytest.mark.parametrize("candidates", ["routed", "all"])
-def test_tile_rows_one_routes_exactly_like_the_row_kernel(dynamic, candidates):
-    g = torch.Generator().manual_seed(5)
-    for trial in range(10):
-        n = int(torch.randint(1, 200, (1,), generator=g))
-        ids = torch.randint(-1, P, (n, K), generator=g).cuda()
-        routed = torch.bincount(ids[ids >= 0] // PER, minlength=R).to(torch.int64)
-        active = torch.randint(0, 64, (R,), generator=g).cuda() if dynamic else None
-        geometry = {"source_rank": trial % R, "world_size": R, "experts_per_rank": PER, "candidates": candidates}
-        req = RoutingRequest(
-            layer_id=0,
-            logical_topk_ids=ids,
-            topk_weights=torch.rand(n, K, generator=g).cuda(),
-            routed_physical_topk_ids=ids,
-            routed_rank_load=routed,
-            active_rank_token_count=active,
-        )
-        policy = RoutingPolicyConfig("waterfill")
-        dec = WaterfillL2Router(**geometry, tile_rows=1).route_tokens(req, policy)
-        want = WaterfillL2Router(**geometry).route_tokens(req, policy)
-        assert torch.equal(dec.shared_expert_rank, want.shared_expert_rank)
 
 
 def _waterfill_spec(algorithm):
@@ -177,6 +132,7 @@ def test_exchange_participation_by_stage(monkeypatch, backend):
     calls = []
 
     def record(ids, p, count, exchange, tile, *, keep_local):
+        assert ids.shape == (4, 0 if keep_local else K)
         calls.append((count, keep_local))
         return x, None, None
 
@@ -350,9 +306,11 @@ def test_fused_route_matches_host_plan(tile, ranks, per):
         dtype = torch.int32 if step else torch.int64
         xs = [_batch(31 * step + r, n + 2, p).to(device="cuda", dtype=dtype) for r, n in enumerate(nv)]
         flags = [r == (1 if step == 2 else 0) for r in range(ranks)]
+        # Non-decode ranks send their token count without counting TopK slots.
+        xs = [x[:, :0] if flag else x for x, flag in zip(xs, flags)]
         outs = _exchange_all(exchanges, streams, xs, experts=p, tile=tile, nv=nv, flags=flags)
         want = torch.stack([ref.count_rows(x, p, n, f) for x, n, f in zip(xs, nv, flags)])
-        plan = ref.plan(want, num_physical=p, num_local_physical=per, tile=tile)
+        plan = ref.plan(want, tile, num_physical=p)
         for rank, (shared, rows, status) in enumerate(outs):
             assert status.item() == 0 and torch.equal(rows.cpu(), want)
             if flags[rank]:

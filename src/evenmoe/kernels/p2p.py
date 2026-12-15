@@ -1,22 +1,14 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
-"""NVLink peer-exchange buffers for an all-gather inside a routing kernel (one NVLink domain).
+"""Allocate one symmetric receive buffer per EP rank for tile Waterfill.
 
-Host side only: one receive buffer per EP rank in torch symmetric memory,
-allocated and rendezvoused once on the EP process group. The kernel side
-(``kernels/tile_waterfill``) implements the protocol: every int32 word is
-``(epoch16 << 16) | value16``; a buffer holds ``2 * world_size * width`` words
-(two halves selected by the parity of ``epoch``, a ``width``-word slot per
-source rank), so a fast peer writing call ``e + 1`` never overwrites call
-``e``. A late peer (``timeout_ns``), a peer already past the call or a value of
-0xFFFF or more fail the call on that rank; the kernel then takes its
-always-valid fallback and still advances ``epoch``. Every EP rank must make
-every call, in the same order, and calls must not overlap. A rank that skips a
-call cannot hang the others (they wait at most ``timeout_ns``), but the
-counters stay out of step, so after a few consecutive timeouts a process
-stops exchanging and keeps its rows local for the rest of its life. An
-overflowing value fails only that call.
+The kernel packs each value with a 16-bit epoch and alternates between two
+halves of the buffer. Each half has one row per source rank. All ranks must
+enter the exchange in the same order, with no overlapping calls.
+
+A timeout, an overwritten slot or a value >= 0xFFFF keeps rows local for
+that call. Only missed calls count toward disabling the exchange.
 """
 
 from __future__ import annotations
@@ -61,20 +53,19 @@ def _host_key() -> int:
     return int.from_bytes(hashlib.blake2b(key.encode(), digest_size=8).digest(), "little", signed=True)
 
 
-def _all_ranks_agree(flag: bool, group: Any, device: torch.device) -> bool:
+def _all_ranks_ready(error: str, group: Any, device: torch.device) -> bool:
     import torch.distributed as dist
 
-    value = torch.tensor([1 if flag else 0], dtype=torch.int32, device=device)
-    dist.all_reduce(value, op=dist.ReduceOp.MIN, group=group)
-    return bool(value.item())
+    ready = torch.tensor([not error], dtype=torch.int32, device=device)
+    dist.all_reduce(ready, op=dist.ReduceOp.MIN, group=group)
+    if ready.item():
+        return True
+    logger.info("P2P peer exchange disabled: %s", error or "a peer cannot use it")
+    return False
 
 
 def create_peer_exchange(group: Any, *, width: int, timeout_ms: float = DEFAULT_TIMEOUT_MS) -> PeerExchange | None:
-    """Collective over the EP ``group`` (eagerly, outside graph capture): buffers for ``width``-word rows.
-
-    Returns None on every rank when P2P is not usable -- ranks on more than one
-    host or no torch symmetric memory -- so all ranks fall back together.
-    """
+    """Set up P2P before graph capture, returning None on all ranks if unavailable."""
 
     import torch.distributed as dist
 
@@ -87,36 +78,39 @@ def create_peer_exchange(group: Any, *, width: int, timeout_ms: float = DEFAULT_
     rank, world_size = dist.get_rank(group), dist.get_world_size(group)
     device = torch.device("cuda", torch.cuda.current_device())
     collective_device = device if "nccl" in str(dist.get_backend(group)).lower() else torch.device("cpu")
-    hosts = torch.empty(world_size, dtype=torch.int64, device=collective_device)
-    dist.all_gather_into_tensor(hosts, torch.tensor([_host_key()], dtype=torch.int64, device=collective_device), group=group)
-    reason = "the EP group spans more than one host" if bool((hosts != hosts[0]).any()) else ""
-    words = 2 * world_size * int(width)
-    buffer: Any = None
-    handle: Any = None
-    if not reason:
-        try:
-            import torch.distributed._symmetric_memory as symm_mem
-
-            buffer = symm_mem.empty(words, dtype=torch.int32, device=device)
-        except _SETUP_ERRORS as exc:
-            reason = f"symmetric memory unavailable ({exc})"
-    # The rendezvous is a collective: every rank enters it or none does.
-    if _all_ranks_agree(not reason, group, collective_device):
-        try:
-            _enable_symm_mem(symm_mem, group)
-            handle = symm_mem.rendezvous(buffer, group)
-            if len(handle.buffer_ptrs) != world_size or not all(handle.buffer_ptrs):
-                reason = "symmetric-memory rendezvous returned unusable peer pointers"
-        except _SETUP_ERRORS as exc:
-            reason = f"symmetric-memory rendezvous failed ({exc})"
-    else:
-        reason = reason or "a peer cannot use it"
-    if not _all_ranks_agree(not reason, group, collective_device):
-        logger.info("P2P peer exchange disabled: %s", reason or "a peer cannot use it")
+    host = torch.tensor([_host_key()], dtype=torch.int64, device=collective_device)
+    hosts = host.new_empty((world_size,))
+    dist.all_gather_into_tensor(hosts, host, group=group)
+    if (hosts != hosts[0]).any():
+        logger.info("P2P peer exchange disabled: the EP group spans more than one host")
         return None
-    buffer.zero_()  # stale words could carry a matching tag
-    torch.cuda.synchronize(device)
-    _all_ranks_agree(True, group, collective_device)
+
+    words = 2 * world_size * int(width)
+    error = ""
+    try:
+        import torch.distributed._symmetric_memory as symm_mem
+
+        buffer = symm_mem.empty(words, dtype=torch.int32, device=device)
+    except _SETUP_ERRORS as exc:
+        error = f"symmetric memory unavailable ({exc})"
+    # Rendezvous is collective. All ranks must have a buffer before entering.
+    if not _all_ranks_ready(error, group, collective_device):
+        return None
+
+    try:
+        _enable_symm_mem(symm_mem, group)
+        handle = symm_mem.rendezvous(buffer, group)
+        if len(handle.buffer_ptrs) != world_size or not all(handle.buffer_ptrs):
+            error = "symmetric-memory rendezvous returned unusable peer pointers"
+    except _SETUP_ERRORS as exc:
+        error = f"symmetric-memory rendezvous failed ({exc})"
+    # Clear stale epochs before the final collective lets peers start writing.
+    if not error:
+        buffer.zero_()
+        torch.cuda.synchronize(device)
+    if not _all_ranks_ready(error, group, collective_device):
+        return None
+
     return PeerExchange(
         rank=rank,
         world_size=world_size,
