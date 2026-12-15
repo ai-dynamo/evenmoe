@@ -212,8 +212,13 @@ def section_b(me, ranks, dev, group):
         req = to_routing_request(
             layer_id=0, logical_topk_ids=x, topk_weights=torch.rand(n, K, device=dev), placement=snap,
             token_count=torch.tensor([n], dtype=torch.int32, device=dev), routed_scaling_factor=RSF, stage=stage,
+            policies=("static", "waterfill") if step >= 2 else (),
         )
-        shared = lb.route_tokens(req).shared_expert_rank.cpu().to(torch.int64)
+        dec = lb.route_tokens(req)
+        shared = dec.shared_expert_rank.cpu().to(torch.int64)
+        out = to_sglang_routing_output(dec, num_routed_experts=p, world_size=ranks, routed_scaling_factor=RSF)
+        assert out.topk_ids.shape == (n, K + 1)
+        assert torch.equal(out.topk_ids[:, K].cpu().to(torch.int64), shared * (PER + 1) + PER)
         row = ref.count_rows(inv[x.cpu().to(torch.int64)], p, n, keep_local=stage != "decode")
         want = ref.assign(ref.plan(all_gather_rows(row.to(dev)).cpu(), num_physical=p, num_local_physical=PER, tile=64), me, n)
         if stage == "decode":

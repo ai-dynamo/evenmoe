@@ -464,6 +464,14 @@ class MoELoadBalancer:
         policy_values = request.policies or self._routing_pipeline.post_topk_policies
         for policy_value in policy_values:
             policy_config = RoutingPolicyConfig.from_value(policy_value)
+            # Overrides can omit the options that selected a collective router.
+            # Reject the filter even on ranks whose current stage would pass it.
+            if policy_config.enabled_stages is not None and getattr(
+                self._routing_policies.get(policy_config.name), "requires_all_stages", False
+            ):
+                raise ValueError(
+                    f"{policy_config.name} requires all stages and cannot use enabled_stages."
+                )
             if not policy_config.should_run_for_stage(request.stage):
                 skipped.append(policy_config.name)
                 continue

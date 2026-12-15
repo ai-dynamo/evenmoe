@@ -113,8 +113,8 @@ class WaterfillL2Router(TokenRouter):
     The constructor receives the stable contiguous physical layout geometry;
     per-request tensors remain in ``RoutingRequest``.
 
-    The router does not consume ``request.placement`` (Waterfill operates on
-    already-physical IDs produced earlier in the EvenMoE token pipeline).
+    Tile mode counts physical IDs itself. Its row-level fallback uses the
+    placement's physical-to-rank map when available.
     """
 
     phase = RoutingPhase.SHARED_EXPERT
@@ -162,6 +162,7 @@ class WaterfillL2Router(TokenRouter):
             if tile_rows > 1
             else None
         )
+        self.requires_all_stages = self.tile_mode is not None
 
     def prepare_layer(self, snapshot: PlacementSnapshot) -> None:
         """Tile mode: set up the P2P exchange once (a collective, outside graph capture)."""

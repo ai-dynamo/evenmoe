@@ -215,6 +215,41 @@ def test_tile_mode_config_errors(monkeypatch):
         ROUTING_POLICY.resolve(RoutingPolicyConfig("waterfill"))
 
 
+@pytest.mark.parametrize("stage", [RoutingStage.DECODE, RoutingStage.PREFILL, RoutingStage.IDLE])
+def test_tile_mode_rejects_per_call_stage_filters_before_running_or_skipping(monkeypatch, stage):
+    tiled = RoutingPolicyConfig("waterfill", metadata={"tile_rows": 64})
+    lb = MoELoadBalancer.from_algorithm(
+        RoutingPipeline.from_value(["static", tiled]), ep_size=R, source_rank=0,
+        experts_per_rank=PER, collectives=object(), a2a_backend="deepep",
+    )
+    # An override need not repeat the tile size used to build the router.
+    gated = RoutingPolicyConfig("waterfill", enabled_stages=frozenset({RoutingStage.DECODE}))
+    x = _batch(7, 0 if stage is RoutingStage.IDLE else 1)
+    req = RoutingRequest(
+        layer_id=0, logical_topk_ids=x, topk_weights=torch.ones_like(x, dtype=torch.float32),
+        placement=_snapshot("cpu"), stage=stage, policies=("static", gated),
+    )
+
+    def unexpected_route(request, policy):
+        pytest.fail("A decoding rank would start the exchange while its peers skip it")
+
+    monkeypatch.setattr(lb._routing_policies["waterfill"], "route_tokens", unexpected_route)
+    with pytest.raises(ValueError, match="enabled_stages"):
+        lb.route_tokens(req)
+
+
+def test_row_level_waterfill_still_accepts_per_call_stage_filters(monkeypatch):
+    monkeypatch.setenv("EVENMOE_WATERFILL_TILE_ROWS", "1")
+    lb = MoELoadBalancer.from_algorithm("waterfill", ep_size=R, source_rank=0, experts_per_rank=PER)
+    gated = RoutingPolicyConfig("waterfill", enabled_stages=frozenset({RoutingStage.DECODE}))
+    x = _batch(7, 1)
+    decision = lb.route_tokens(RoutingRequest(
+        layer_id=0, logical_topk_ids=x, topk_weights=torch.ones_like(x, dtype=torch.float32),
+        placement=_snapshot("cpu"), stage=RoutingStage.PREFILL, policies=("static", gated),
+    ))
+    assert decision.metadata["skipped_policies"] == ("waterfill",)
+
+
 def test_tile_mode_rejects_more_than_32_ranks_before_building(monkeypatch):
     from evenmoe.core.policy import ExpertDeploymentConfig
 

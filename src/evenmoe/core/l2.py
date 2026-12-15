@@ -71,7 +71,11 @@ class GlobalLogicalCountConsumer(Protocol):
 
 @runtime_checkable
 class TokenRouter(Protocol):
-    """One framework-neutral policy in the ordered L2 pipeline."""
+    """One framework-neutral policy in the ordered L2 pipeline.
+
+    A router may set ``requires_all_stages = True`` to reject stage filters,
+    including per-call overrides that could make some ranks skip an exchange.
+    """
 
     phase: RoutingPhase
 
