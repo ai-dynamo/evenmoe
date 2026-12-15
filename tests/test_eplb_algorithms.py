@@ -132,6 +132,71 @@ def test_balanced_packing_preserves_all_assignment_invariants(
         assert len(slots) == num_items
 
 
+def _reference_greedy_packing(weight: torch.Tensor, num_packs: int):
+    """The per-layer Python loop ``balanced_packing`` used before it stepped all layers at once."""
+    num_layers, num_groups = weight.shape
+    groups_per_pack = num_groups // num_packs
+    indices_list = weight.float().sort(-1, descending=True).indices.tolist()
+    weight_list = weight.tolist()
+    pack_index_list = [[-1] * num_groups for _ in range(num_layers)]
+    rank_in_pack_list = [[-1] * num_groups for _ in range(num_layers)]
+    for i in range(num_layers):
+        pack_weights = [0] * num_packs
+        pack_items = [0] * num_packs
+        for group in indices_list[i]:
+            pack = min(
+                (j for j in range(num_packs) if pack_items[j] < groups_per_pack),
+                key=pack_weights.__getitem__,
+            )
+            pack_index_list[i][group] = pack
+            rank_in_pack_list[i][group] = pack_items[pack]
+            pack_weights[pack] += weight_list[i][group]
+            pack_items[pack] += 1
+    return (
+        torch.tensor(pack_index_list, dtype=torch.int64),
+        torch.tensor(rank_in_pack_list, dtype=torch.int64),
+    )
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize(
+    ("num_layers", "num_items", "num_packs"),
+    [
+        (1, 4, 2),
+        (2, 6, 3),
+        (3, 8, 4),
+        (16, 8, 4),
+        (7, 10, 5),
+        (40, 416, 2),
+        (40, 416, 8),
+        (40, 416, 32),
+    ],
+)
+@pytest.mark.parametrize("kind", ["random", "tied", "zero", "int64", "small_int64", "bfloat16"])
+def test_balanced_packing_matches_reference_greedy(num_layers, num_items, num_packs, kind):
+    generator = torch.Generator().manual_seed(num_layers * 1000 + num_items + num_packs)
+    shape = (num_layers, num_items)
+    if kind == "random":
+        weight = torch.rand(shape, generator=generator)
+    elif kind == "tied":
+        weight = torch.randint(0, 3, shape, generator=generator).float()
+    elif kind == "zero":
+        weight = torch.zeros(shape)
+    elif kind == "int64":
+        weight = torch.randint(0, 10**9, shape, generator=generator)
+    elif kind == "small_int64":
+        weight = torch.randint(0, 5, shape, generator=generator)
+    else:
+        weight = torch.rand(shape, generator=generator).to(torch.bfloat16)
+
+    pack_index, rank_in_pack = balanced_packing(weight, num_packs=num_packs)
+    expected_pack_index, expected_rank_in_pack = _reference_greedy_packing(weight, num_packs)
+
+    assert pack_index.dtype == torch.int64 and rank_in_pack.dtype == torch.int64
+    assert torch.equal(pack_index, expected_pack_index)
+    assert torch.equal(rank_in_pack, expected_rank_in_pack)
+
+
 @pytest.mark.unit
 def test_balanced_packing_is_deterministic_for_uniform_weights():
     weight = torch.ones(3, 8)
