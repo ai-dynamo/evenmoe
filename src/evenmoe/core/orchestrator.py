@@ -196,15 +196,22 @@ class MoELoadBalancer:
         No placement version or snapshot cache is maintained by the
         orchestrator. Policies that derive execution state consume the
         framework's current snapshot at this explicit lifecycle event.
+
+        Every registered router is notified, not only the configured
+        pipeline's: a ``RoutingRequest.policies`` override can run any of
+        them, and a router that keeps per-layer placement state (LPLB, METRO)
+        would otherwise keep routing with the placement it first saw.
         """
 
-        policy_names = (
-            tuple(policy.name for policy in self._routing_pipeline.post_topk_policies)
-            if self._routing_pipeline.post_topk_policies
-            else tuple(self._routing_policies)
+        pipeline_names = tuple(
+            policy.name for policy in self._routing_pipeline.post_topk_policies
         )
-        for policy_name in policy_names:
+        prepared: set[int] = set()
+        for policy_name in dict.fromkeys((*pipeline_names, *self._routing_policies)):
             router = self._routing_policies[policy_name]
+            if id(router) in prepared:
+                continue
+            prepared.add(id(router))
             prepare = getattr(router, "prepare_layer", None)
             if prepare is not None:
                 prepare(placement)
