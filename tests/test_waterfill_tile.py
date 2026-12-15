@@ -20,7 +20,7 @@ from evenmoe import MoELoadBalancer, RoutingRequest
 from evenmoe.core.routing_pipeline import RoutingPipeline
 from evenmoe.core.types import RoutingPolicyConfig, RoutingStage
 from evenmoe.kernels import tile_waterfill as twf
-from evenmoe.kernels.tile_waterfill import count_and_exchange, payload_width, plan_and_assign
+from evenmoe.kernels.tile_waterfill import payload_width, route
 from evenmoe.policies.l2.waterfill import ROUTING_POLICY, WaterfillL2Router
 
 cuda = pytest.mark.skipif(not torch.cuda.is_available(), reason="requires a CUDA device")
@@ -110,7 +110,7 @@ def test_tile_rows_one_is_todays_waterfill(monkeypatch, load_view, candidates):
     assert caps.supported_a2a_backends == ("deepep", "megamoe") and caps.supports_concurrent_microbatches
     lb = MoELoadBalancer.from_algorithm("waterfill", ep_size=R, source_rank=0, experts_per_rank=PER)
     router = lb._routing_policies["waterfill"]
-    assert router.tile_mode is None and router.candidates == candidates
+    assert router.tile_rows == 1 and router.candidates == candidates
 
 
 @cuda
@@ -156,35 +156,42 @@ def test_tile_mode_capabilities_knobs_and_composition(monkeypatch):
     lb = MoELoadBalancer.from_algorithm(
         "waterfill", ep_size=R, source_rank=1, experts_per_rank=PER, collectives=collectives, a2a_backend="deepep"
     )
-    assert lb._routing_policies["waterfill"].tile_mode.tile_rows == 24
+    assert lb._routing_policies["waterfill"].tile_rows == 24
     assert ROUTING_POLICY.resolve(RoutingPolicyConfig("waterfill", metadata={"tile_rows": 1})).rank_load == "global"
 
 
 def test_tile_mode_without_collectives_routes_as_local_row_level_waterfill(monkeypatch):
     monkeypatch.setenv("EVENMOE_WATERFILL_TILE_ROWS", "64")
     lb = MoELoadBalancer.from_algorithm("waterfill", ep_size=R, source_rank=1, experts_per_rank=PER, collectives=None)
-    tile_mode = lb._routing_policies["waterfill"].tile_mode
-    tile_mode.set_up_exchange()  # no EP process group: nothing to set up
-    assert tile_mode.peer_exchange is None
+    lb.on_placement_committed(_snapshot("cpu"))
+    assert lb._routing_policies["waterfill"].peer_exchange is None
 
 
-@pytest.mark.parametrize("a2a_backend", ["deepep", "megamoe", None])
-def test_tile_mode_on_megamoe_exchanges_only_in_decode_graph_capture(monkeypatch, a2a_backend):
-    monkeypatch.setenv("EVENMOE_WATERFILL_TILE_ROWS", "64")
-    lb = MoELoadBalancer.from_algorithm(
-        "waterfill", ep_size=R, source_rank=1, experts_per_rank=PER, collectives=object(), a2a_backend=a2a_backend
+@pytest.mark.parametrize("backend", ["deepep", "megamoe", None])
+def test_exchange_participation_by_stage(monkeypatch, backend):
+    router = WaterfillL2Router(
+        source_rank=1, world_size=R, experts_per_rank=PER, tile_rows=64, a2a_backend=backend,
     )
-    tile_mode = lb._routing_policies["waterfill"].tile_mode
-    assert tile_mode is not None and tile_mode.decode_graphs_only == (a2a_backend == "megamoe")
+    router.peer_exchange = object()
     x = _batch(7, 4)
-    capturing = [False]
-    monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: capturing[0])
+    calls = []
+
+    def record(ids, p, count, exchange, tile, *, keep_local):
+        calls.append((count, keep_local))
+        return x, None, None
+
+    monkeypatch.setattr(twf, "route", record)
     for capture in (False, True):
-        capturing[0] = capture
+        monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda capture=capture: capture)
         for stage in (None, *RoutingStage):
-            req = RoutingRequest(layer_id=0, logical_topk_ids=x, topk_weights=torch.rand(4, K), stage=stage)
-            want = a2a_backend != "megamoe" or (capture and stage is RoutingStage.DECODE)
-            assert tile_mode.exchanges(req) == want
+            calls.clear()
+            req = RoutingRequest(layer_id=0, logical_topk_ids=x, topk_weights=torch.rand(4, K),
+                                 stage=stage, token_count=4)
+            decoding = stage is RoutingStage.DECODE
+            exchange = backend != "megamoe" or (capture and decoding)
+            assert (router._route_tiles(req, x) is x) == (exchange and decoding)
+            count = 0 if stage is RoutingStage.IDLE else 4
+            assert calls == ([(count, not decoding)] if exchange else [])
 
 
 def test_tile_mode_config_errors(monkeypatch):
@@ -253,45 +260,21 @@ def test_tile_mode_rejects_more_than_32_ranks_before_building(monkeypatch):
     assert RoutingPipeline.from_value("static+waterfill").is_applicable(ExpertDeploymentConfig(routes_shared_expert=True, ep_size=33)) is None
 
 
-def test_the_orchestrator_counts_rank_load_only_for_row_level_waterfill(monkeypatch):
-    for tile_rows, counted in ((64, False), (1, True)):
-        monkeypatch.setenv("EVENMOE_WATERFILL_TILE_ROWS", str(tile_rows))
-        monkeypatch.setenv("WATERFILL_LOAD_VIEW", "local")
-        lb = MoELoadBalancer.from_algorithm("waterfill", ep_size=R, source_rank=0, experts_per_rank=PER, collectives=object())
-        calls = []
+@pytest.mark.parametrize("tile", [1, 64])
+def test_only_row_mode_requests_rank_load(monkeypatch, tile):
+    monkeypatch.setenv("EVENMOE_WATERFILL_TILE_ROWS", str(tile))
+    lb = MoELoadBalancer.from_algorithm("waterfill", ep_size=R, source_rank=0, experts_per_rank=PER)
+    calls = []
 
-        def counter(physical, placement, policy, calls=calls):
-            calls.append(policy.name)
-            return torch.zeros(R, dtype=torch.int64)
+    def counter(physical, placement, policy):
+        calls.append(policy.name)
+        return torch.zeros(R, dtype=torch.int64)
 
-        lb._rank_load_counter = counter
-        router = lb._routing_policies["waterfill"]
-        seen = []
-        monkeypatch.setattr(router, "route_tokens", lambda request, policy, seen=seen: seen.append(request.routed_rank_load) or _passthrough(request, policy))
-        x = _batch(3, 4)
-        lb.route_tokens(RoutingRequest(layer_id=0, logical_topk_ids=x, topk_weights=torch.rand(4, K), placement=_snapshot(torch.device("cpu"))))
-        assert (calls == ["waterfill"]) == counted and (seen[0] is not None) == counted
-
-
-def _passthrough(request, policy):
-    from evenmoe.core.types import RoutingDecision
-
-    ids = request.routed_physical_topk_ids
-    return RoutingDecision(routed_physical_topk_ids=ids, topk_weights=request.topk_weights,
-                           shared_expert_rank=torch.zeros(ids.shape[0], dtype=torch.int64), metadata={"policy": policy.name})
-
-
-def test_the_idle_stage_never_vetoes_the_plan(monkeypatch):
-    monkeypatch.setenv("EVENMOE_WATERFILL_TILE_ROWS", "64")
-    lb = MoELoadBalancer.from_algorithm("waterfill", ep_size=R, source_rank=1, experts_per_rank=PER, collectives=object())
-    tile_mode = lb._routing_policies["waterfill"].tile_mode
-    tile_mode.peer_exchange = object()
-    seen = []
-    monkeypatch.setattr(twf, "count_and_exchange", lambda physical, num_physical, token_count, exchange, *, keep_local: seen.append((token_count, keep_local)) or (None, None))
-    x = torch.full((1, K), -1, dtype=torch.int64)  # one padding row, as SGLang gives an idle DP rank
-    req = RoutingRequest(layer_id=0, logical_topk_ids=x, topk_weights=torch.rand(1, K), routed_physical_topk_ids=x, stage=RoutingStage.IDLE)
-    assert tile_mode.plan(req, x) is None
-    assert seen == [(0, True)]  # no rows: its keep-local flag does not count
+    lb._rank_load_counter = counter
+    x = _batch(3, 0)
+    lb.route_tokens(RoutingRequest(layer_id=0, logical_topk_ids=x, topk_weights=torch.rand(0, K),
+                                   placement=_snapshot("cpu")))
+    assert calls == (["waterfill"] if tile == 1 else [])
 
 
 def test_create_peer_exchange_checks_its_arguments_and_needs_an_initialized_group():
@@ -309,8 +292,8 @@ def test_single_rank_tile_mode_routes_as_row_level_waterfill_without_warning(mon
     monkeypatch.setenv("EVENMOE_WATERFILL_TILE_ROWS", "64")
     lb = MoELoadBalancer.from_algorithm("waterfill", ep_size=1, source_rank=0, experts_per_rank=PER)
     router = lb._routing_policies["waterfill"]
-    router.tile_mode.set_up_exchange()
-    assert router.tile_mode.peer_exchange is None
+    router.prepare_layer(ref.snapshot(1, "cpu"))
+    assert router.peer_exchange is None
     x = _batch(5, 6, PER).cuda()
     req = RoutingRequest(layer_id=0, logical_topk_ids=x, topk_weights=torch.rand(6, K).cuda(), routed_physical_topk_ids=x, stage=RoutingStage.DECODE)
     with caplog.at_level("WARNING"):
@@ -323,14 +306,14 @@ def test_single_rank_tile_mode_routes_as_row_level_waterfill_without_warning(mon
 
 @cuda
 @pytest.mark.parametrize("experts", [P, P + 1, P + 2, P + 3, 12282])
-def test_count_and_exchange_matches_the_host_mirror(experts):
+def test_count_matches_the_host_mirror(experts):
     # A one-rank exchange exercises the real payload, including every padding width.
     (ex,) = ref.local_peer_exchanges(1, payload_width(experts))
     for n, dtype in ((0, torch.int32), (37, torch.int64), (1100, torch.int32)):
         ids = torch.randint(-1, experts + 3, (n, K), generator=torch.Generator().manual_seed(n), dtype=dtype)
         for count in (None, max(n - 3, 0), torch.tensor([max(n - 5, 0)]), torch.empty(0)):
             for keep in (False, True):
-                rows, status = count_and_exchange(ids.cuda(), experts, count, ex, keep_local=keep)
+                _, rows, status = route(ids.cuda(), experts, count, ex, 64, keep_local=keep)
                 assert status.item() == 0
                 assert torch.equal(rows[0].cpu(), ref.count_rows(ids, experts, count, keep))
 
@@ -340,102 +323,85 @@ def test_count_rejects_payload_above_shared_memory_limit():
     experts = 12283  # round_up(12283 + 2, 4) * 4 leaves no space for static shared memory
     (ex,) = ref.local_peer_exchanges(1, payload_width(experts))
     with pytest.raises(Exception, match="shared memory"):
-        count_and_exchange(_batch(1, 1).cuda(), experts, 1, ex)
+        route(_batch(1, 1).cuda(), experts, 1, ex, 64)
 
 
-@cuda
-@pytest.mark.parametrize("tile", TILES)
-def test_plan_and_assign_matches_the_host_mirror(tile):
-    for seed, ranks in ((0, 8), (1, 8), (2, 4)):  # seed 0: all ranks idle but one
-        per = PER if ranks == 8 else 16
-        g = torch.Generator().manual_seed(seed)
-        nv = [0] * (ranks - 1) + [37] if seed == 0 else torch.randint(0, 200, (ranks,), generator=g).tolist()
-        gathered = _gathered([_batch(seed * 31 + r, nv[r], ranks * per) for r in range(ranks)], nv, ranks * per)
-        # Rank 0 is idle for seed 0. Only a flag from a nonempty rank vetoes the plan.
-        for failed, flagged in ((0, None), (1, None), (0, 0), (0, ranks - 1)):
-            rows = gathered.clone()
-            if flagged is not None:
-                rows[flagged, ranks * per + 1] = 1
-            status = torch.tensor([failed], dtype=torch.int32, device="cuda") if flagged is None else None
-            want = ref.plan(rows, num_physical=ranks * per, num_local_physical=per, tile=tile, status=failed)
-            for rank, n in enumerate(nv):
-                inputs = [rows]
-                if failed:  # A failed exchange may leave peer rows unset. K2 must ignore them.
-                    junk = rows.clone()
-                    junk[torch.arange(ranks) != rank] = torch.iinfo(torch.int32).max
-                    inputs.append(junk)
-                for counts in inputs:
-                    shared = plan_and_assign(
-                        counts.cuda(), num_local_physical=per, rank=rank,
-                        num_tokens=n + 2, tile_rows=tile, status=status,
-                    )
-                    assert torch.equal(shared.cpu(), ref.assign(want, rank, n + 2))
-
-
-def _exchange_all(exchanges, streams, inputs, *, experts=P, flags=None):
+def _exchange_all(exchanges, streams, inputs, *, experts=P, tile=64, flags=None, nv=None):
     outputs = []
     torch.cuda.synchronize()
-    for rank, (ex, stream, x) in enumerate(zip(exchanges, streams, inputs, strict=True)):
+    for r, (ex, stream, x) in enumerate(zip(exchanges, streams, inputs, strict=True)):
         with torch.cuda.stream(stream):
-            outputs.append(count_and_exchange(x, experts, len(x), ex, keep_local=flags is not None and flags[rank]))
+            outputs.append(route(x, experts, len(x) if nv is None else nv[r], ex, tile,
+                                 keep_local=flags is not None and flags[r]))
     torch.cuda.synchronize()
     return outputs
 
 
 @cuda
-@pytest.mark.parametrize("tile", TILES)
-def test_p2p_emulated_group_gives_the_quotas_on_every_rank(tile):
-    exchanges = ref.local_peer_exchanges(R, payload_width(P))
-    streams = [torch.cuda.Stream() for _ in range(R)]
-    for it in range(3):
-        xs = [_batch(10 * it + r, NV[r]).to(torch.int32).cuda() for r in range(R)]
-        flags = [it == 2 and r == 2 for r in range(R)]  # call 2: rank 2 is outside the enabled stages
-        outs = _exchange_all(exchanges, streams, xs, flags=flags)
-        want = torch.stack([ref.count_rows(x.cpu(), P, n, f) for x, n, f in zip(xs, NV, flags)])
-        received = torch.zeros(R, dtype=torch.int64)
-        for r in range(R):
-            rows, status = outs[r]
-            assert torch.equal(rows.cpu(), want) and int(status.item()) == 0
-            shared = plan_and_assign(rows, num_local_physical=PER, rank=r, num_tokens=NV[r], tile_rows=tile, status=status)
-            received += torch.bincount(shared.cpu(), minlength=R)
-        assert received.tolist() == _plan(want, tile)[0].tolist()  # every rank's split adds up to the same quotas
-        if it == 2:
-            assert received.tolist() == NV  # kept local
+@pytest.mark.parametrize("tile", [*TILES, 1 << 24])  # final case overflows the 25-bit cost key
+@pytest.mark.parametrize("ranks,per", [(4, 16), (8, PER), (32, 4)])
+def test_fused_route_matches_host_plan(tile, ranks, per):
+    p = ranks * per
+    exchanges = ref.local_peer_exchanges(ranks, payload_width(p))
+    streams = [torch.cuda.Stream() for _ in exchanges]
+    # One active source, skewed loads, then a prefill veto. Include padding after nv.
+    for step in range(3):
+        nv = [0] * (ranks - 1) + [37] if step == 0 else [(7 * r) % 23 for r in range(ranks)]
+        dtype = torch.int32 if step else torch.int64
+        xs = [_batch(31 * step + r, n + 2, p).to(device="cuda", dtype=dtype) for r, n in enumerate(nv)]
+        flags = [r == (1 if step == 2 else 0) for r in range(ranks)]
+        outs = _exchange_all(exchanges, streams, xs, experts=p, tile=tile, nv=nv, flags=flags)
+        want = torch.stack([ref.count_rows(x, p, n, f) for x, n, f in zip(xs, nv, flags)])
+        plan = ref.plan(want, num_physical=p, num_local_physical=per, tile=tile)
+        for rank, (shared, rows, status) in enumerate(outs):
+            assert status.item() == 0 and torch.equal(rows.cpu(), want)
+            if flags[rank]:
+                assert shared.numel() == 0
+            else:
+                assert shared.dtype == dtype
+                assert torch.equal(shared.cpu(), ref.assign(plan, rank, nv[rank] + 2))
 
 
 @cuda
-def test_a_rank_that_keeps_skipping_calls_cannot_stall_the_others():
-    exchanges = ref.local_peer_exchanges(R, payload_width(P), timeout_ms=5.0)
-    x = _batch(1, 4).to(torch.int32).cuda()
-    for call in range(9):  # rank 0 never calls
-        statuses = []
-        for r in range(1, R):
-            _, status = count_and_exchange(x, P, 4, exchanges[r])
-            statuses.append(int(status.item()))
-        if call < 8:
-            assert all(st & 1 for st in statuses)  # timed out, rows kept local
-        else:
-            assert statuses == [8] * (R - 1)  # stopped exchanging: no more waiting
+def test_kernel_rejects_more_than_32_ranks():
+    exchanges = ref.local_peer_exchanges(33, payload_width(33 * PER))
+    with pytest.raises(Exception, match="ranks"):
+        route(_batch(1, 4).cuda(), 33 * PER, 4, exchanges[0], 64)
 
 
 @cuda
-def test_an_overflowing_rank_still_waits_for_its_peers():
-    """Without host syncs, a rank that overflows on every call must not run ahead and overwrite slots."""
+@pytest.mark.parametrize("reason", [1, 2], ids=["timeout", "overwritten"])
+def test_missing_peer_keeps_rows_local_and_stops_after_eight_misses(reason):
+    ex = ref.local_peer_exchanges(R, payload_width(P), timeout_ms=5.0)[0]
+    if reason == 2:
+        ex._keepalive[0][0] = 0x7000 << 16  # every peer slot has a future epoch
+    x = _batch(2, 4).int().cuda()
+    for call in range(9):
+        shared, _, status = route(x, P, 3, ex, 64)
+        assert shared.tolist() == [0, 0, 0, -1]
+        assert status.item() == (reason if call < 8 else 8)
+    assert ex.state.tolist() == [8, 8]
 
+
+@cuda
+def test_overflow_waits_for_peers_and_recovers_without_tripping_the_breaker():
     exchanges = ref.local_peer_exchanges(R, payload_width(P))
-    streams = [torch.cuda.Stream() for _ in range(R)]
-    big = _batch(7, 0xFFFF).to(torch.int32).cuda()
-    small = _batch(8, 4).to(torch.int32).cuda()
-    statuses = {r: [] for r in range(R)}
+    streams = [torch.cuda.Stream() for _ in exchanges]
+    big = torch.zeros((0xFFFF, 1), dtype=torch.int32, device="cuda")
+    small = _batch(8, 4).int().cuda()
+    # Queue all of rank 0's calls first. Returning early on overflow would
+    # let it overwrite peer slots before the other ranks can read them.
+    results = []
     torch.cuda.synchronize()
-    for r in range(R):  # rank 0 enqueues all its calls before any peer
-        with torch.cuda.stream(streams[r]):
-            for _ in range(6):
-                x, nv = (big, 0xFFFF) if r == 0 else (small, 4)
-                statuses[r].append(count_and_exchange(x, P, nv, exchanges[r])[1])
+    for rank, ex in enumerate(exchanges):
+        with torch.cuda.stream(streams[rank]):
+            batches = [big if rank == 0 else small] * 9 + [small]
+            results.append([route(x, P, len(x), ex, 64) for x in batches])
     torch.cuda.synchronize()
-    assert all(int(s.item()) == 4 for r in range(R) for s in statuses[r])  # overflow only, never out of step
-    assert all(ex.state.tolist() == [6, 0] for ex in exchanges)
+    for rank, calls in enumerate(results):
+        assert [status.item() for _, _, status in calls] == [4] * 9 + [0]
+        assert all((shared == rank).all() for shared, _, _ in calls[:-1])
+        assert exchanges[rank].state.tolist() == [10, 0]
 
 
 @cuda
@@ -450,64 +416,8 @@ def test_the_exchange_epoch_wraps_around():
     x = _batch(9, 4).to(torch.int32).cuda()
     for call in range(5):  # epochs 0xFFFE, 0xFFFF, 0, 1, 2
         outs = _exchange_all(exchanges, streams, [x] * R)
-        assert [int(status.item()) for _, status in outs] == [0] * R
+        assert [int(status.item()) for _, _, status in outs] == [0] * R
         assert all(int(ex.state[0].item()) == (0xFFFE + call) & 0xFFFF for ex in exchanges)
-
-
-@cuda
-def test_a_peer_already_past_the_call_fails_it_at_once_and_counts_toward_the_breaker():
-    exchanges = ref.local_peer_exchanges(R, payload_width(P))
-    exchanges[0]._keepalive[0][0] = 0x7000 << 16  # rank 0's inbox: every peer's words from a later call
-    x = _batch(2, 4).to(torch.int32).cuda()
-    for call in range(9):  # only rank 0 calls; no wait for the timeout
-        _, status = count_and_exchange(x, P, 4, exchanges[0])
-        assert int(status.item()) == (2 if call < 8 else 8)
-    assert exchanges[0].state.tolist() == [8, 8]
-
-
-@cuda
-def test_a_cost_beyond_the_plan_key_keeps_every_row_local():
-    gathered = _gathered([_batch(r, n) for r, n in enumerate(NV)], NV)
-    tile = 1 << 24  # 4 * tile alone exceeds the 25-bit cost key
-    want = _plan(gathered, tile)
-    assert want[0].tolist() == NV
-    for rank in range(R):
-        shared = plan_and_assign(gathered.cuda(), num_local_physical=PER, rank=rank, num_tokens=NV[rank], tile_rows=tile)
-        assert shared.cpu().tolist() == [rank] * NV[rank]
-
-
-@cuda
-def test_32_ranks_exchange_and_33_are_rejected():
-    ranks, per, tile = 32, 4, 16
-    nv = [(7 * r) % 23 for r in range(ranks)]
-    exchanges = ref.local_peer_exchanges(ranks, payload_width(ranks * per))
-    streams = [torch.cuda.Stream() for _ in range(ranks)]
-    xs = [_batch(r, nv[r], ranks * per).to(torch.int32).cuda() for r in range(ranks)]
-    outs = _exchange_all(exchanges, streams, xs, experts=ranks * per)
-    want = torch.stack([ref.count_rows(x.cpu(), ranks * per, n) for x, n in zip(xs, nv)])
-    plan = ref.plan(want, num_physical=ranks * per, num_local_physical=per, tile=tile)
-    for r, (rows, status) in enumerate(outs):
-        assert int(status.item()) == 0 and torch.equal(rows.cpu(), want)
-        shared = plan_and_assign(rows, num_local_physical=per, rank=r, num_tokens=nv[r], tile_rows=tile, status=status)
-        assert torch.equal(shared.cpu(), ref.assign(plan, r, nv[r]))
-    too_many = ref.local_peer_exchanges(33, payload_width(33 * per))
-    with pytest.raises(Exception, match="ranks"):
-        count_and_exchange(xs[0], 33 * per, 4, too_many[0])
-    with pytest.raises(Exception, match="ranks"):
-        plan_and_assign(torch.zeros(33, payload_width(33 * per), dtype=torch.int32, device="cuda"), num_local_physical=per, rank=0, num_tokens=1, tile_rows=tile)
-
-
-@cuda
-def test_an_overflowing_batch_keeps_its_call_local_without_stopping_the_exchange():
-    exchanges = ref.local_peer_exchanges(R, payload_width(P))
-    streams = [torch.cuda.Stream() for _ in range(R)]
-    big = _batch(7, 0xFFFF).to(torch.int32).cuda()  # rank 0's row count does not fit 16 bits
-    small = _batch(8, 4).to(torch.int32).cuda()
-    for call in range(10):  # more than the 8 failures that would stop a missed-call exchange
-        last = call == 9  # then a batch that fits goes through again
-        outs = _exchange_all(exchanges, streams, [small if last else big] + [small] * (R - 1))
-        assert [int(status.item()) for _, status in outs] == [0 if last else 4] * R
-        assert all(int(ex.state[1].item()) == 0 for ex in exchanges)
 
 
 def _snapshot(device):
@@ -515,87 +425,21 @@ def _snapshot(device):
 
 
 @cuda
-def test_policy_through_the_orchestrator_and_the_adapter_including_an_idle_rank(monkeypatch):
-    from evenmoe.adapters.sglang.routing import to_routing_request, to_sglang_routing_output
-
-    dev, tile = torch.device("cuda"), 24
-    snap = _snapshot(dev)
-    inv = snap.default_physical_for_logical.cpu().to(torch.int64)
-    logical = [_batch(11 + r, n) for r, n in enumerate(NV)]
-    full = _gathered([inv[x] for x in logical], NV)
-    config = RoutingPolicyConfig("waterfill", metadata={"tile_rows": tile})
-    # K1's exchange is covered by the P2P tests here and by tests/multigpu_waterfill_tile.py;
-    # this one checks what the policy feeds K1 and does with its result.
-    (local,) = ref.local_peer_exchanges(1, payload_width(P))
-    for s in range(R):  # rank 4 routes an empty batch and still joins the exchange
-        lb = MoELoadBalancer.from_algorithm(RoutingPipeline.from_value(["static", config]), ep_size=R, source_rank=s, experts_per_rank=PER, collectives=object())
-        tile_mode = lb._routing_policies["waterfill"].tile_mode
-        tile_mode.peer_exchange = object()  # stands in for prepare_layer's P2P set-up
-
-        def exchange(physical, num_physical, token_count, peer_exchange, *, keep_local, s=s, tile_mode=tile_mode):
-            assert peer_exchange is tile_mode.peer_exchange and not keep_local
-            row, _ = count_and_exchange(physical, num_physical, token_count, local)
-            assert torch.equal(row[0].cpu(), full[s])
-            return full.to(dev), torch.zeros(1, dtype=torch.int32, device=dev)
-
-        monkeypatch.setattr(twf, "count_and_exchange", exchange)
-        x = torch.cat([logical[s], torch.full((2, K), -1, dtype=torch.int64)]).to(torch.int32).to(dev)  # 2 padded rows
-        req = to_routing_request(
-            layer_id=0, logical_topk_ids=x, topk_weights=torch.rand(x.shape[0], K, device=dev), placement=snap,
-            token_count=torch.tensor([NV[s]], dtype=torch.int32, device=dev), routed_scaling_factor=2.5, stage="decode",
-        )
-        dec = lb.route_tokens(req)
-        want = ref.assign(_plan(full, tile), s, x.shape[0])
-        assert torch.equal(dec.shared_expert_rank.cpu().to(torch.int64), want)
-        out = to_sglang_routing_output(dec, num_routed_experts=P, world_size=R, routed_scaling_factor=2.5)
-        assert torch.equal(out.topk_ids[: NV[s], K].cpu().to(torch.int64), want[: NV[s]] * (PER + 1) + PER)
-
-
-@cuda
-def test_tile_mode_plans_decode_only_but_every_rank_still_exchanges(monkeypatch):
-    dev = torch.device("cuda")
-    snap = _snapshot(dev)
-    gated = RoutingPolicyConfig("waterfill", metadata={"tile_rows": 64})
-    (local,) = ref.local_peer_exchanges(1, payload_width(P))
-    calls = []
-
-    def exchange(physical, num_physical, token_count, peer_exchange, *, keep_local):
-        calls.append(keep_local)
-        row, _ = count_and_exchange(physical, num_physical, token_count, local, keep_local=keep_local)
-        return row.repeat(R, 1), torch.zeros(1, dtype=torch.int32, device=dev)
-
-    monkeypatch.setattr(twf, "count_and_exchange", exchange)
-    s = 3
-    x = _batch(50, 20).to(torch.int32).to(dev)
-    lb = MoELoadBalancer.from_algorithm(RoutingPipeline.from_value(["static", gated]), ep_size=R, source_rank=s, experts_per_rank=PER, collectives=object())
-    lb._routing_policies["waterfill"].tile_mode.peer_exchange = object()
+@pytest.mark.parametrize("with_peers", [True, False])
+def test_fallback_matches_local_row_waterfill(monkeypatch, with_peers):
     monkeypatch.setenv("WATERFILL_LOAD_VIEW", "local")
-    row_lb = MoELoadBalancer.from_algorithm("static+waterfill", ep_size=R, source_rank=s, experts_per_rank=PER)
-    monkeypatch.delenv("WATERFILL_LOAD_VIEW")
+    monkeypatch.setenv("EVENMOE_WATERFILL_TILE_ROWS", "1")
+    row = MoELoadBalancer.from_algorithm("waterfill", ep_size=R, source_rank=3, experts_per_rank=PER)
+    monkeypatch.setenv("EVENMOE_WATERFILL_TILE_ROWS", "64")
+    tile = MoELoadBalancer.from_algorithm("waterfill", ep_size=R, source_rank=3, experts_per_rank=PER)
+    if with_peers:
+        tile._routing_policies["waterfill"].peer_exchange = object()
+        monkeypatch.setattr(twf, "route", lambda *args, **kwargs: (None, None, None))
+    x = _batch(50, 20).cuda()
+    snap = _snapshot("cuda")
     for stage in (None, *RoutingStage):
-        req = RoutingRequest(layer_id=0, logical_topk_ids=x, topk_weights=torch.rand(20, K, device=dev), placement=snap, stage=stage)
-        dec = lb.route_tokens(req)
-        assert "waterfill" in dec.metadata["executed_policies"]  # called on every stage
-        if stage is RoutingStage.DECODE:  # every rank flags nothing: the tile plan
-            assert calls[-1] is False and dec.shared_expert_rank.shape == (20,)
-        else:  # this rank keeps every rank's rows out of the plan and routes as local row-level Waterfill
-            assert calls[-1] is True
-            assert torch.equal(dec.shared_expert_rank, row_lb.route_tokens(req).shared_expert_rank)
-    assert len(calls) == 1 + len(RoutingStage)
-
-
-@cuda
-def test_without_p2p_tile_mode_routes_as_local_row_level_waterfill(monkeypatch):
-    dev = torch.device("cuda")
-    snap = _snapshot(dev)
-    tiled = RoutingPolicyConfig("waterfill", metadata={"tile_rows": 64})
-    for s in (0, 3):
-        x = _batch(40 + s, 20).to(torch.int32).to(dev)
-        req = RoutingRequest(layer_id=0, logical_topk_ids=x, topk_weights=torch.rand(20, K, device=dev), placement=snap)
-        tile_lb = MoELoadBalancer.from_algorithm(RoutingPipeline.from_value(["static", tiled]), ep_size=R, source_rank=s, experts_per_rank=PER, collectives=object())
-        assert tile_lb._routing_policies["waterfill"].tile_mode.peer_exchange is None  # no process group: no P2P
-        monkeypatch.setenv("WATERFILL_LOAD_VIEW", "local")
-        row_lb = MoELoadBalancer.from_algorithm("static+waterfill", ep_size=R, source_rank=s, experts_per_rank=PER)
-        monkeypatch.delenv("WATERFILL_LOAD_VIEW")
-        got, want = tile_lb.route_tokens(req), row_lb.route_tokens(req)
-        assert torch.equal(got.shared_expert_rank, want.shared_expert_rank)
+        if with_peers and stage is RoutingStage.DECODE:
+            continue
+        req = RoutingRequest(layer_id=0, logical_topk_ids=x, topk_weights=torch.rand(20, K, device="cuda"),
+                             placement=snap, stage=stage)
+        assert torch.equal(tile.route_tokens(req).shared_expert_rank, row.route_tokens(req).shared_expert_rank)

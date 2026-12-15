@@ -1,8 +1,7 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
-"""Waterfill tile-mode kernels (the algorithm is in ``csrc/tile_waterfill.cuh``):
-K1 counts and exchanges the per-expert rows, K2 plans and assigns."""
+"""Tile Waterfill counts, exchanges and assigns shared rows in one CTA."""
 
 from __future__ import annotations
 
@@ -42,41 +41,32 @@ def _module(dtype: torch.dtype) -> Module:
         "tile_waterfill",
         *args,
         cuda_files=["tile_waterfill.cuh"],
-        cuda_wrappers=[
-            ("twf_count_exchange", f"twf_count_exchange<{args}>"),
-            ("twf_plan_assign", f"twf_plan_assign<{args}>"),
-        ],
+        cuda_wrappers=[("route", f"tile_waterfill<{args}>")],
         source_root=_HERE,
     )
 
 
 def warm_up() -> None:
-    """Build and load both kernels for every id dtype, outside CUDA graph capture.
-
-    On MegaMoE the first call that runs them is inside a decode graph capture.
-    """
-
+    """Compile both ID types before graph capture."""
     for dtype in (torch.int32, torch.int64):
         _module(dtype)
 
 
-def count_and_exchange(
+def route(
     physical_ids: Tensor,
     num_physical: int,
     token_count: Tensor | int | None,
     exchange: PeerExchange,
+    tile_rows: int,
     *,
     keep_local: bool = False,
-) -> tuple[Tensor, Tensor]:
-    """K1 gathers one count row per rank and returns ``(rows [R, W], status [1])``.
+) -> tuple[Tensor, Tensor, Tensor]:
+    """Return shared ranks, exchanged counts and exchange status.
 
-    ``physical_ids`` is the ``[num_tokens, top_k]`` routed TopK; ``token_count``
-    (rows that are not padding) is a device tensor, an int, or None or an empty
-    tensor (all).
-    ``keep_local`` marks a rank whose stage does not use the plan: if any rank
-    with rows sets it, K2 keeps every rank's rows local for this call.
+    Non-decode ranks set keep_local and get an empty rank tensor. A nonempty
+    such rank vetoes the plan for all decoding ranks. A missing or empty
+    token count means all rows are valid.
     """
-
     device = physical_ids.device
     ids = (
         physical_ids.contiguous()
@@ -93,39 +83,10 @@ def count_and_exchange(
 
     out = torch.empty((exchange.world_size, payload_width(num_physical)), dtype=torch.int32, device=device)
     status = torch.empty(1, dtype=torch.int32, device=device)
-    _module(ids.dtype).twf_count_exchange(
-        ids, nv_tensor, out, exchange.peer_buffers, exchange.state, status,
-        nv_value, int(keep_local), num_physical, exchange.rank, exchange.buffer_words,
-        exchange.timeout_ns, _pdl(device.index),
+    shared = torch.empty(0 if keep_local else ids.shape[0], dtype=ids.dtype, device=device)
+    _module(ids.dtype).route(
+        ids, nv_tensor, out, exchange.peer_buffers, exchange.state, status, shared,
+        nv_value, int(keep_local), num_physical, tile_rows, exchange.rank,
+        exchange.buffer_words, exchange.timeout_ns, _pdl(device.index),
     )
-    return out, status
-
-
-def plan_and_assign(
-    gathered: Tensor,
-    *,
-    num_local_physical: int,
-    rank: int,
-    num_tokens: int,
-    tile_rows: int,
-    status: Tensor | None = None,
-    out_dtype: torch.dtype = torch.int64,
-) -> Tensor:
-    """K2: the shared-expert destination rank of each of this rank's ``num_tokens`` rows (-1 past nv).
-
-    ``tile_rows`` is the MoE kernel's tile, the same on every rank.
-    """
-
-    device = gathered.device
-    shared_rank = torch.empty(num_tokens, dtype=out_dtype, device=device)
-    _module(out_dtype).twf_plan_assign(
-        gathered.to(torch.int32).contiguous(),
-        torch.empty(0, dtype=torch.int32, device=device) if status is None else status,
-        shared_rank,
-        gathered.shape[0] * int(num_local_physical),
-        int(num_local_physical),
-        int(tile_rows),
-        int(rank),
-        _pdl(device.index),
-    )
-    return shared_rank
+    return shared, out, status
