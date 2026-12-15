@@ -7,6 +7,8 @@ import pytest
 import torch
 
 from evenmoe import (
+    A2A_DEEPEP,
+    A2A_NONE,
     ExpertDeploymentConfig,
     MoELoadBalancer,
     PlacementSnapshot,
@@ -252,6 +254,76 @@ def test_ultraep_is_applicable_once_the_framework_carries_the_metadata():
         )
         is None
     )
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("algorithm", ["static", "dynamic_random", "fake+static"])
+def test_per_rank_replica_picks_are_rejected_without_a2a_dispatch(algorithm):
+    """Under A2A ``none`` every EP rank computes the same tokens and the outputs
+    are summed, so ranks that pick different replicas drop or double a token's
+    contribution from that expert."""
+    reason = RoutingPipeline.from_value(algorithm).is_applicable(
+        ExpertDeploymentConfig(num_redundant_experts=8, ep_size=8, a2a_backend=A2A_NONE)
+    )
+    assert reason is not None
+    assert "without A2A dispatch" in reason
+
+
+@pytest.mark.unit
+def test_dynamic_is_rank_invariant_without_a2a_dispatch():
+    assert (
+        RoutingPipeline.from_value("dynamic").is_applicable(
+            ExpertDeploymentConfig(num_redundant_experts=8, ep_size=8, a2a_backend=A2A_NONE)
+        )
+        is None
+    )
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize(
+    "deployment",
+    [
+        {"ep_size": 8, "a2a_backend": A2A_DEEPEP},
+        {"ep_size": 8, "a2a_backend": "deepep_v2"},
+        {"ep_size": 8, "a2a_backend": None},
+        {"ep_size": 1, "a2a_backend": A2A_NONE},
+        {"ep_size": None, "a2a_backend": A2A_NONE},
+    ],
+)
+@pytest.mark.parametrize("algorithm", ["static", "dynamic_random"])
+def test_per_rank_replica_picks_stay_applicable_with_dispatch_or_unknown(algorithm, deployment):
+    """Only a known ``none`` backend on more than one EP rank is rejected."""
+    assert (
+        RoutingPipeline.from_value(algorithm).is_applicable(
+            ExpertDeploymentConfig(num_redundant_experts=8, **deployment)
+        )
+        is None
+    )
+
+
+@pytest.mark.unit
+def test_dynamic_random_ranks_disagree_and_dynamic_ranks_agree():
+    """The property ``rank_invariant`` declares, checked on two simulated ranks."""
+    from evenmoe.policies.l2.replica import (
+        route_dynamic_random_replicas,
+        route_dynamic_replicas,
+    )
+
+    candidates = torch.tensor([[0, 4], [1, 5], [2, 6], [3, 7]])
+    counts = torch.tensor([2, 2, 2, 2])
+    topk = torch.randint(0, 4, (64, 2), generator=torch.Generator().manual_seed(0))
+    random_picks, hashed_picks = [], []
+    for rank in range(2):
+        torch.manual_seed(rank)
+        random_picks.append(route_dynamic_random_replicas(topk, candidates, counts))
+        hashed_picks.append(route_dynamic_replicas(topk, candidates, counts))
+    assert not torch.equal(random_picks[0], random_picks[1])
+    assert torch.equal(hashed_picks[0], hashed_picks[1])
+
+    registry = builtin_registry()
+    assert registry.lookup("dynamic").rank_invariant
+    assert not registry.lookup("dynamic_random").rank_invariant
+    assert not registry.lookup("static").rank_invariant
 
 
 @pytest.mark.unit

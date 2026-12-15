@@ -12,6 +12,7 @@ from evenmoe.core.policy import (
     A2A_DEEPEP,
     A2A_FLASHINFER_MEGAMOE,
     A2A_MEGAMOE,
+    A2A_NONE,
     ExpertDeploymentConfig,
     RoutingCapabilities,
 )
@@ -43,6 +44,21 @@ def a2a_backend_from_sglang(name: str | None) -> str | None:
     if name is None:
         return None
     return _SGLANG_A2A_BACKENDS.get(name)
+
+
+def _deployment_a2a_backend(name: str | None) -> str | None:
+    """``--moe-a2a-backend`` for ``ExpertDeploymentConfig.a2a_backend``.
+
+    ``"none"`` becomes :data:`A2A_NONE`; a backend with no EvenMoE name keeps
+    its SGLang name, so it is known not to be ``"none"`` either.
+    """
+
+    if name is None:
+        return None
+    if name == "none":
+        return A2A_NONE
+    mapped = a2a_backend_from_sglang(name)
+    return mapped if mapped is not None else name
 
 
 def resolve_sglang_a2a_backend(capabilities: RoutingCapabilities, requested: str) -> str:
@@ -94,18 +110,21 @@ def to_deployment_config(
     the context does not hold. Placement metadata is carried: this adapter
     threads ``PlacementPlan.metadata`` into the committed snapshot. The EP size
     and expert count let a policy such as ``ultraep`` report its layout
-    preconditions while SGLang reads its configuration.
+    preconditions while SGLang reads its configuration, and the A2A backend lets
+    a policy that picks replicas per rank refuse ``--moe-a2a-backend none``.
     """
 
+    moe = context.config_bag("exec").moe
     model_info = context.resources.mlb_model_info
     return ExpertDeploymentConfig(
-        num_redundant_experts=context.config_bag("exec").moe.ep_num_redundant_experts,
+        num_redundant_experts=moe.ep_num_redundant_experts,
         routes_shared_expert=routes_shared_expert,
         carries_placement_metadata=True,
         ep_size=context.parallel.ep_size,
         num_logical_experts=(
             None if model_info is None else int(model_info["num_logical_experts"])
         ),
+        a2a_backend=_deployment_a2a_backend(getattr(moe, "moe_a2a_backend", None)),
     )
 
 
