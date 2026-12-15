@@ -111,6 +111,15 @@ jobs:
           "$HOME/.venv/bin/python" -m pip install pytest pytest-cov pytest-timeout
           "$HOME/.venv/bin/python" -m pip install -e .
 
+      - &check-cuda
+        name: Verify CUDA is available to PyTorch
+        id: check_cuda
+        shell: python
+        run: |
+          import torch
+          if not torch.cuda.is_available():
+              raise SystemExit("GPU tests require CUDA, but torch.cuda.is_available() returned False")
+
       - name: Run CUDA kernel tests
         run: |
           python -m pytest tests/test_lplb_cuda_kernels.py \
@@ -160,6 +169,8 @@ jobs:
           "$HOME/.venv/bin/python" -m pip install pytest pytest-cov pytest-timeout
           "$HOME/.venv/bin/python" -m pip install -e .
 
+      - *check-cuda
+
       - name: Run integration tests
         run: |
           python -m pytest -m integration \
@@ -173,7 +184,7 @@ jobs:
       # L1 placement -> commit -> L2 routing at DeepSeek-V3 scale. The first
       # LPLB case NVRTC-compiles its LP shape set, hence the longer timeout.
       - name: Run end-to-end pipeline tests
-        if: ${{ !cancelled() }}
+        if: ${{ !cancelled() && steps.check_cuda.outcome == 'success' }}
         run: |
           python -m pytest tests/test_e2e_pipeline.py \
                            -v -s -rs --tb=short --timeout=600 \
