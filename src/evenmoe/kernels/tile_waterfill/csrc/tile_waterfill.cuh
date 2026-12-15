@@ -8,9 +8,8 @@
 // K1 twf_count_exchange: one CTA counts this rank's routed rows per physical
 //   expert into its payload row -- [0, P) counts of the first nv tokens, [P]
 //   nv, [P + 1] keep-local flag (this rank's stage does not use the plan;
-//   ignored when nv = 0), zero padding to W = round_up(P + 2, 4) -- and, with
-//   peer buffers, all-gathers every rank's row over NVLink (protocol in
-//   evenmoe/kernels/p2p.py); without them it only writes the row. After
+//   ignored when nv = 0), zero padding to W = round_up(P + 2, 4) -- and
+//   all-gathers every rank's row over NVLink (see kernels/p2p.py). After
 //   kTwfMaxFailures consecutive timed-out or overwritten exchanges (a rank
 //   that keeps skipping calls) the process stops exchanging and keeps rows
 //   local; an overflowing value keeps only that call local.
@@ -102,7 +101,6 @@ __global__ void __launch_bounds__(kTwfThreads) twf_count_exchange_kernel(const I
                                                                          const int32_t* __restrict__ token_count,
                                                                          int64_t token_count_value,
                                                                          int keep_local,
-                                                                         int32_t* __restrict__ payload_out,
                                                                          int32_t* __restrict__ gathered,
                                                                          const int64_t* __restrict__ peer_buffers,
                                                                          int32_t* __restrict__ state,
@@ -115,29 +113,21 @@ __global__ void __launch_bounds__(kTwfThreads) twf_count_exchange_kernel(const I
   device::PDLTriggerSecondary<true>();
   const int tid = threadIdx.x;
   const int width = twf_payload_width(num_physical);
-  extern __shared__ __align__(16) int twf_smem[];
-  int* payload = twf_smem;       // [width], 16-byte aligned
-  int* hist = twf_smem + width;  // [num_physical]
+  // The histogram already occupies the first num_physical words of the wire row.
+  extern __shared__ __align__(16) int payload[];
   __shared__ int failed;
-  for (int p = tid; p < num_physical; p += kTwfThreads) hist[p] = 0;
-  if (tid == 0) failed = 0;
-  __syncthreads();
   int64_t nv = token_count != nullptr ? token_count[0] : token_count_value;
   nv = nv < 0 ? 0 : (nv > num_tokens ? num_tokens : nv);
+  for (int j = tid; j < width; j += kTwfThreads) {
+    payload[j] = j == num_physical ? static_cast<int>(nv) : (j == num_physical + 1 ? keep_local : 0);
+  }
+  if (tid == 0) failed = 0;
+  __syncthreads();
+#pragma unroll 2
   for (int64_t e = tid; e < nv * top_k; e += kTwfThreads) {
     const int64_t p = static_cast<int64_t>(ids[e]);
-    if (p >= 0 && p < num_physical) atomicAdd(&hist[p], 1);
+    if (p >= 0 && p < num_physical) atomicAdd(&payload[p], 1);
   }
-  __syncthreads();
-  for (int j = tid; j < width; j += kTwfThreads) {
-    const int w = j < num_physical    ? hist[j]
-                  : j == num_physical ? static_cast<int>(nv)
-                  : j == num_physical + 1 ? keep_local
-                                          : 0;
-    payload[j] = w;
-    if (payload_out != nullptr) payload_out[j] = w;
-  }
-  if (peer_buffers == nullptr) return;
   __syncthreads();
   if (state[1] >= kTwfMaxFailures) {  // peers keep missing calls: stop waiting, keep rows local
     for (int j = tid; j < width; j += kTwfThreads) gathered[rank * width + j] = payload[j];
@@ -328,7 +318,6 @@ __global__ void __launch_bounds__(kTwfPlanThreads) twf_plan_assign_kernel(const 
 template <typename IdT>
 void twf_count_exchange(tvm::ffi::TensorView ids,
                         tvm::ffi::TensorView token_count,
-                        tvm::ffi::TensorView payload_out,
                         tvm::ffi::TensorView gathered,
                         tvm::ffi::TensorView peer_buffers,
                         tvm::ffi::TensorView state,
@@ -336,7 +325,6 @@ void twf_count_exchange(tvm::ffi::TensorView ids,
                         int64_t token_count_value,
                         int64_t keep_local,
                         int64_t num_physical,
-                        int64_t num_ranks,
                         int64_t rank,
                         int64_t buffer_words,
                         int64_t timeout_ns,
@@ -344,38 +332,33 @@ void twf_count_exchange(tvm::ffi::TensorView ids,
   using namespace host;
   SymbolicDevice device_;
   auto num_tokens = SymbolicSize{"num_tokens"}, top_k = SymbolicSize{"top_k"}, num_nv = SymbolicSize{"num_nv"};
-  auto payload_words = SymbolicSize{"payload_words"}, num_peers = SymbolicSize{"num_peers"};
+  auto num_peers = SymbolicSize{"num_peers"};
   auto gathered_rows = SymbolicSize{"gathered_rows"}, gathered_cols = SymbolicSize{"gathered_cols"};
   auto e1 = SymbolicSize{"state"}, s1 = SymbolicSize{"status"};
   TensorMatcher({num_tokens, top_k}).with_device<kDLCUDA>(device_).with_dtype<IdT>().verify(ids);
   TensorMatcher({num_nv}).with_device<kDLCUDA>(device_).with_dtype<int32_t>().verify(token_count);
-  TensorMatcher({payload_words}).with_device<kDLCUDA>(device_).with_dtype<int32_t>().verify(payload_out);
   TensorMatcher({gathered_rows, gathered_cols}).with_device<kDLCUDA>(device_).with_dtype<int32_t>().verify(gathered);
   TensorMatcher({num_peers}).with_device<kDLCUDA>(device_).with_dtype<int64_t>().verify(peer_buffers);
   TensorMatcher({e1}).with_device<kDLCUDA>(device_).with_dtype<int32_t>().verify(state);
   TensorMatcher({s1}).with_device<kDLCUDA>(device_).with_dtype<int32_t>().verify(status);
+  // Reserve 16 bytes for static shared memory and two words for nv and keep_local.
+  constexpr int64_t max_experts = (kTwfMaxSharedBytes - 16) / sizeof(int) - 2;
+  RuntimeCheck(num_physical > 0 && num_physical <= max_experts,
+               "waterfill tile mode needs 1..", max_experts, " physical experts for the shared memory count");
   const int64_t w = twf_payload_width(static_cast<int>(num_physical));
-  const int64_t shared_bytes = (w + num_physical) * static_cast<int64_t>(sizeof(int));
-  const bool exchange = num_peers.unwrap() > 0;
-  // 16 bytes stay for the kernel's static shared memory (``failed``).
-  RuntimeCheck(shared_bytes + 16 <= kTwfMaxSharedBytes, "waterfill tile mode: ", num_physical, " physical experts need ",
-               shared_bytes, " bytes of shared memory for the count, above ", kTwfMaxSharedBytes);
-  RuntimeCheck(num_physical > 0, "waterfill tile mode needs at least one physical expert");
-  RuntimeCheck(num_nv.unwrap() <= 1 && payload_words.unwrap() == (exchange ? 0 : w), "bad token_count / payload");
-  RuntimeCheck(!exchange || (num_ranks > 0 && num_ranks <= kTwfMaxRanks && timeout_ns > 0),
+  const int64_t num_ranks = gathered_rows.unwrap();
+  RuntimeCheck(num_nv.unwrap() <= 1, "bad token_count");
+  RuntimeCheck(num_ranks > 0 && num_ranks <= kTwfMaxRanks && timeout_ns > 0,
                "P2P exchange needs 1..", kTwfMaxRanks, " ranks and a positive timeout");
-  RuntimeCheck(!exchange || (num_peers.unwrap() == num_ranks && rank >= 0 && rank < num_ranks &&
-                             gathered_rows.unwrap() == num_ranks && gathered_cols.unwrap() == w &&
-                             e1.unwrap() == 2 && s1.unwrap() == 1 && buffer_words >= 2 * num_ranks * w),
+  RuntimeCheck(num_peers.unwrap() == num_ranks && rank >= 0 && rank < num_ranks && gathered_cols.unwrap() == w &&
+                   e1.unwrap() == 2 && s1.unwrap() == 1 && buffer_words >= 2 * num_ranks * w,
                "P2P exchange arguments do not match the EP group or the payload width");
-  LaunchKernel(1, kTwfThreads, device_.unwrap(), static_cast<std::size_t>(shared_bytes)).enable_pdl(pdl != 0)(
+  LaunchKernel(1, kTwfThreads, device_.unwrap(), w * sizeof(int)).enable_pdl(pdl != 0)(
       twf_count_exchange_kernel<IdT>, static_cast<const IdT*>(ids.data_ptr()), num_tokens.unwrap(),
       static_cast<int>(top_k.unwrap()), num_nv.unwrap() == 1 ? static_cast<const int32_t*>(token_count.data_ptr()) : nullptr,
-      token_count_value, static_cast<int>(keep_local != 0), exchange ? nullptr : static_cast<int32_t*>(payload_out.data_ptr()),
-      exchange ? static_cast<int32_t*>(gathered.data_ptr()) : nullptr,
-      exchange ? static_cast<const int64_t*>(peer_buffers.data_ptr()) : nullptr,
-      exchange ? static_cast<int32_t*>(state.data_ptr()) : nullptr,
-      exchange ? static_cast<int32_t*>(status.data_ptr()) : nullptr, static_cast<int>(num_ranks), static_cast<int>(rank),
+      token_count_value, static_cast<int>(keep_local != 0), static_cast<int32_t*>(gathered.data_ptr()),
+      static_cast<const int64_t*>(peer_buffers.data_ptr()), static_cast<int32_t*>(state.data_ptr()),
+      static_cast<int32_t*>(status.data_ptr()), static_cast<int>(num_ranks), static_cast<int>(rank),
       static_cast<int>(num_physical), static_cast<long long>(timeout_ns));
 }
 

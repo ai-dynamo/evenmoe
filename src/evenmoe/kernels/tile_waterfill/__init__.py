@@ -36,25 +36,16 @@ def _pdl(device_index: int) -> int:
 
 
 @cache_once
-def _count_exchange_module(id_dtype: torch.dtype) -> Module:
-    args = make_cpp_args(id_dtype)
+def _module(dtype: torch.dtype) -> Module:
+    args = make_cpp_args(dtype)
     return load_jit(
-        "tile_waterfill_k1",
+        "tile_waterfill",
         *args,
         cuda_files=["tile_waterfill.cuh"],
-        cuda_wrappers=[("twf_count_exchange", f"twf_count_exchange<{args}>")],
-        source_root=_HERE,
-    )
-
-
-@cache_once
-def _plan_assign_module(out_dtype: torch.dtype) -> Module:
-    args = make_cpp_args(out_dtype)
-    return load_jit(
-        "tile_waterfill_k2",
-        *args,
-        cuda_files=["tile_waterfill.cuh"],
-        cuda_wrappers=[("twf_plan_assign", f"twf_plan_assign<{args}>")],
+        cuda_wrappers=[
+            ("twf_count_exchange", f"twf_count_exchange<{args}>"),
+            ("twf_plan_assign", f"twf_plan_assign<{args}>"),
+        ],
         source_root=_HERE,
     )
 
@@ -66,19 +57,18 @@ def warm_up() -> None:
     """
 
     for dtype in (torch.int32, torch.int64):
-        _count_exchange_module(dtype)
-        _plan_assign_module(dtype)
+        _module(dtype)
 
 
 def count_and_exchange(
     physical_ids: Tensor,
     num_physical: int,
     token_count: Tensor | int | None,
-    exchange: PeerExchange | None = None,
+    exchange: PeerExchange,
     *,
     keep_local: bool = False,
-) -> tuple[Tensor, Tensor | None]:
-    """K1: ``(gathered [R, W], status [1])`` with a P2P exchange, else ``(this rank's row [W], None)``.
+) -> tuple[Tensor, Tensor]:
+    """K1 gathers one count row per rank and returns ``(rows [R, W], status [1])``.
 
     ``physical_ids`` is the ``[num_tokens, top_k]`` routed TopK; ``token_count``
     (rows that are not padding) is a device tensor, an int, or None or an empty
@@ -88,27 +78,25 @@ def count_and_exchange(
     """
 
     device = physical_ids.device
-    ids = physical_ids.contiguous() if physical_ids.numel() else torch.empty_like(physical_ids, memory_format=torch.contiguous_format)
+    ids = (
+        physical_ids.contiguous()
+        if physical_ids.numel()
+        else torch.empty_like(physical_ids, memory_format=torch.contiguous_format)
+    )
     if isinstance(token_count, Tensor) and token_count.numel() == 0:
-        token_count = None  # as the host mirror: no count means every row
+        token_count = None
     if isinstance(token_count, Tensor):
         nv_tensor, nv_value = token_count.reshape(-1)[:1].to(device=device, dtype=torch.int32), 0
     else:
         nv_tensor = torch.empty(0, dtype=torch.int32, device=device)
         nv_value = ids.shape[0] if token_count is None else int(token_count)
-    width = payload_width(num_physical)
-    none32 = torch.empty(0, dtype=torch.int32, device=device)
-    if exchange is not None:
-        out = torch.empty((exchange.world_size, width), dtype=torch.int32, device=device)
-        status = torch.empty(1, dtype=torch.int32, device=device)
-        tensors = (none32, out, exchange.peer_buffers, exchange.state, status)
-        scalars = (exchange.world_size, exchange.rank, exchange.buffer_words, exchange.timeout_ns)
-    else:
-        out, status = torch.empty(width, dtype=torch.int32, device=device), None
-        tensors = (out, none32.view(0, 1), torch.empty(0, dtype=torch.int64, device=device), none32, none32)
-        scalars = (1, 0, 0, 1)
-    _count_exchange_module(ids.dtype).twf_count_exchange(
-        ids, nv_tensor, *tensors, nv_value, int(bool(keep_local)), int(num_physical), *scalars, _pdl(device.index)
+
+    out = torch.empty((exchange.world_size, payload_width(num_physical)), dtype=torch.int32, device=device)
+    status = torch.empty(1, dtype=torch.int32, device=device)
+    _module(ids.dtype).twf_count_exchange(
+        ids, nv_tensor, out, exchange.peer_buffers, exchange.state, status,
+        nv_value, int(keep_local), num_physical, exchange.rank, exchange.buffer_words,
+        exchange.timeout_ns, _pdl(device.index),
     )
     return out, status
 
@@ -130,7 +118,7 @@ def plan_and_assign(
 
     device = gathered.device
     shared_rank = torch.empty(num_tokens, dtype=out_dtype, device=device)
-    _plan_assign_module(out_dtype).twf_plan_assign(
+    _module(out_dtype).twf_plan_assign(
         gathered.to(torch.int32).contiguous(),
         torch.empty(0, dtype=torch.int32, device=device) if status is None else status,
         shared_rank,

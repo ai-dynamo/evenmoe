@@ -512,22 +512,18 @@ class MoELoadBalancer:
                 if current_physical is None:
                     current_physical = _default_physical_routing(request)
 
-                # The shared-expert policy levels this rank's own contribution,
-                # so it reads this rank's realised routed load.
                 spec = self._policy_spec(policy_config)
-                # A policy declaring rank_load=None (Waterfill tile mode) counts itself.
-                routed_rank_load = None if spec is not None and spec.rank_load is None else self._rank_load_counter(
-                    current_physical,
-                    request.placement,
-                    policy_config,
-                )
-
-                if spec is not None and spec.rank_load == "global":
+                # Routers registered without a spec keep the default local view.
+                view = spec.rank_load if spec is not None else "local"
+                routed_rank_load = active_rank_token_count = None
+                if view is not None:
+                    routed_rank_load = self._rank_load_counter(
+                        current_physical, request.placement, policy_config
+                    )
+                if view == "global":
                     routed_rank_load, active_rank_token_count = self._global_rank_load(
                         routed_rank_load, request
                     )
-                else:
-                    active_rank_token_count = None
 
                 policy_request = replace(
                     request,

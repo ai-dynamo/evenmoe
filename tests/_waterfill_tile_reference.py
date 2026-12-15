@@ -5,11 +5,34 @@
 
 import torch
 
+from evenmoe.core.types import PlacementSnapshot
 from evenmoe.kernels.p2p import PeerExchange
 from evenmoe.kernels.tile_waterfill import payload_width
 
+R, PER, K = 8, 32, 8
+P = R * PER
+TILES = (1, 8, 16, 24, 32, 64, 128)
 COST_LIMIT = 1 << 25
 ROW_WEIGHT4 = 6  # 4 * rho, rho = 1.5
+
+
+def snapshot(ranks, device):
+    p = ranks * PER
+    p2l = torch.randperm(p, generator=torch.Generator().manual_seed(3))
+    inv = torch.argsort(p2l).to(torch.int32)
+    return PlacementSnapshot(
+        layer_id=0, num_logical_experts=p, num_physical_experts=p, ep_size=ranks, num_local_physical_experts=PER,
+        physical_to_logical_map=p2l.to(device), logical_to_physical_candidates=inv[:, None].to(torch.int64).to(device),
+        logical_to_physical_count=torch.ones(p, dtype=torch.int64, device=device), default_physical_for_logical=inv.to(device),
+    )
+
+
+def batch(seed, n, experts=P):
+    g = torch.Generator().manual_seed(seed)
+    if n == 0:
+        return torch.zeros(0, K, dtype=torch.int64)
+    hot = torch.rand(experts, generator=g) ** 3
+    return torch.stack([torch.multinomial(hot, K, generator=g) for _ in range(n)])
 
 
 def count_rows(physical_ids, num_physical, token_count, keep_local=False):

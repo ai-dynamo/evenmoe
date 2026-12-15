@@ -181,11 +181,13 @@ LPLB requires redundant replicas (`--ep-num-redundant-experts > 0`) and a record
 
 #### Waterfill tile mode (decode)
 
-A grouped GEMM pays for whole `BLOCK_M`-row tiles, so in decode a rank's MoE time follows its tiles, not its rows. With `tile_rows` > 1 (policy metadata or `EVENMOE_WATERFILL_TILE_ROWS`; the default 1 is row-level Waterfill), Waterfill places decode's shared-expert rows in whole tiles of a plan that every rank computes from per-expert counts exchanged over NVLink P2P. Set `tile_rows` to the MoE kernel's `BLOCK_M`, for example 64 for DeepGEMM on SM90 (DeepEP masked grouped GEMM or MegaMoE).
+Grouped GEMM processes whole tiles. To place shared-expert rows by tile count during decode, set `EVENMOE_WATERFILL_TILE_ROWS` to the kernel's `BLOCK_M` (e.g. 64 for DeepGEMM on SM90). Policy metadata `tile_rows` overrides the environment. The default `1` keeps row-level Waterfill.
 
-- **Decode only.** Tile mode selects decode internally and rejects `enabled_stages` both at setup and in `RoutingRequest.policies`. Waterfill falls back to local row-level routing on other stages, without P2P, with LPLB, UltraEP or METRO, and on MegaMoE outside a decode CUDA graph (for example, above `--cuda-graph-max-bs`). The current setup also falls back when the EP group spans hosts, even within one NVLink domain.
-- **Every EP rank must make every routing call** (an idle rank routes an empty batch), so on DeepEP the exchange also runs in prefill, costing about 3% of prefill throughput (8 × H20, DeepSeek-V3 FP8, DeepEP normal, gsm8k and MMLU prompts). On MegaMoE every EP rank must replay the same decode CUDA graph or none (SGLang ensures it). A rank that misses calls cannot hang the others: the exchange times out, keeps that call local, and stops after 8 consecutive misses.
-- At most 32 EP ranks, no two-batch overlap, SM80 or newer. `WATERFILL_LOAD_VIEW` and `WATERFILL_CANDIDATES` do not apply to the tile plan (`WATERFILL_CANDIDATES` still applies to the local fallback).
+- Use up to 32 EP ranks on one SM80+ host with NVLink P2P and no two-batch overlap. Cross-host groups fall back to local row-level routing even within one NVLink domain.
+- **DeepEP** exchanges per-expert counts on every call. Idle ranks must participate with an empty batch. This cost about 3% of prefill throughput on 8 × H20 with DeepSeek-V3 FP8, DeepEP normal and GSM8K/MMLU prompts.
+- **MegaMoE** exchanges only during decode CUDA graph replay. All ranks must replay the same graph together.
+- On either backend, a missed exchange times out and keeps rows local. Eight consecutive misses disable exchange.
+- Tile mode rejects `enabled_stages` at setup and in `RoutingRequest.policies`. Other stages, eager MegaMoE, missing P2P and combinations with LPLB, UltraEP or METRO use local row-level routing. `WATERFILL_CANDIDATES` still applies to that fallback. The tile plan ignores it and `WATERFILL_LOAD_VIEW`.
 
 ### vLLM
 

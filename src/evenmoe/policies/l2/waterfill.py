@@ -23,30 +23,20 @@ independent options shape it, set with ``WATERFILL_LOAD_VIEW`` /
 cancels in the kernel's weights, so they are W times the ``local`` + ``all``
 weights; only the candidate set differs. Every path is sync-free.
 
-Tile mode (``tile_rows`` > 1, from metadata or ``EVENMOE_WATERFILL_TILE_ROWS``,
-set to the MoE kernel's ``BLOCK_M``): in decode, place the shared rows in whole
-GEMM tiles of a plan every rank computes from the per-expert counts it
-exchanges over NVLink P2P (:mod:`evenmoe.kernels.tile_waterfill`). Every other
-call routes as ``local`` row-level Waterfill: other stages, no P2P, and on
-MegaMoE every call outside a decode CUDA graph capture. The options above do
-not apply to the tile plan (``WATERFILL_CANDIDATES`` still applies to that
-local fallback). The tile plan returns ``shared_expert_rank`` in the routed
-ids' dtype, the row-level paths in int64.
-
-The framework contract: every EP rank makes every routing call (an idle rank
-routes an empty batch, or its padding rows with ``token_count`` 0 or stage
-``idle``); on MegaMoE every EP rank replays the same decode CUDA graph or
-none does (SGLang takes ``can_run_decode_cuda_graph`` as the minimum over the
-DP ranks).
+Tile mode uses the GEMM block height (``tile_rows`` > 1) to place shared rows
+in decode. DeepEP exchanges per-expert counts on every call, including idle
+ranks. MegaMoE exchanges only in decode graphs replayed by every rank.
+Other calls use local row-level Waterfill. The tile plan returns ranks in
+the physical ID dtype, and the row-level paths return int64.
 """
 
 from __future__ import annotations
 
 import logging
 import os
-from dataclasses import replace
+from dataclasses import dataclass, field, replace
 from functools import partial
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import torch
 from torch import Tensor
@@ -61,7 +51,12 @@ from evenmoe.core.types import (
     RoutingRequest,
     RoutingStage,
 )
+from evenmoe.kernels import tile_waterfill
+from evenmoe.kernels.ops.counting import count_routed_per_rank
 from evenmoe.kernels.ops.waterfill import waterfill_select
+
+if TYPE_CHECKING:
+    from evenmoe.kernels.p2p import PeerExchange
 
 logger = logging.getLogger(__name__)
 
@@ -83,39 +78,29 @@ def waterfill_option(option: str) -> str:
     return choice
 
 
-def tile_rows_option(config: RoutingPolicyConfig) -> int:
-    """``tile_rows`` from the policy metadata, else ``EVENMOE_WATERFILL_TILE_ROWS``, else 1 (row-level)."""
-
-    rows = config.metadata.get("tile_rows")
-    if rows is None:
-        rows = os.environ.get("EVENMOE_WATERFILL_TILE_ROWS", "").strip() or "1"
-    try:
-        value = int(rows) if isinstance(rows, str) else rows
-    except ValueError:
-        value = None
-    if type(value) is not int or not 1 <= value <= _MAX_TILE_ROWS:
-        raise ValueError(f"waterfill tile_rows must be an int in [1, {_MAX_TILE_ROWS}], got {rows!r}.")
-    return value
-
-
 _MAX_TILE_ROWS = 1 << 25  # the plan's cost key
 
 
+def _check_tile_rows(value: object) -> int:
+    if type(value) is not int or not 1 <= value <= _MAX_TILE_ROWS:
+        raise ValueError(f"waterfill tile_rows must be an int in [1, {_MAX_TILE_ROWS}], got {value!r}.")
+    return value
+
+
+def tile_rows_option(config: RoutingPolicyConfig) -> int:
+    rows = config.metadata.get("tile_rows")
+    if rows is None:
+        rows = os.environ.get("EVENMOE_WATERFILL_TILE_ROWS", "").strip() or "1"
+    if isinstance(rows, str):
+        try:
+            rows = int(rows)
+        except ValueError:
+            raise ValueError(f"Invalid waterfill tile_rows: {rows!r}.") from None
+    return _check_tile_rows(rows)
+
+
 class WaterfillL2Router(TokenRouter):
-    """Shared-expert Waterfill rank selection router.
-
-    Implements ``core.TokenRouter``. ``route_tokens`` consumes a
-    ``RoutingRequest`` whose canonical fields carry per-batch state:
-
-    - ``request.routed_rank_load``: per-rank routed expert assignment count.
-    - ``request.active_rank_token_count``: per-rank active token count
-      (set only in dynamic mode; ``None`` signals static mode).
-    The constructor receives the stable contiguous physical layout geometry;
-    per-request tensors remain in ``RoutingRequest``.
-
-    Tile mode counts physical IDs itself. Its row-level fallback uses the
-    placement's physical-to-rank map when available.
-    """
+    """Choose shared ranks while preserving the routed physical IDs and weights."""
 
     phase = RoutingPhase.SHARED_EXPERT
 
@@ -141,8 +126,7 @@ class WaterfillL2Router(TokenRouter):
             raise ValueError("WaterfillL2Router.local_preference must be positive.")
         if experts_per_rank <= 0:
             raise ValueError("WaterfillL2Router.experts_per_rank must be positive.")
-        if not 1 <= tile_rows <= _MAX_TILE_ROWS:
-            raise ValueError(f"WaterfillL2Router.tile_rows must lie in [1, {_MAX_TILE_ROWS}].")
+        _check_tile_rows(tile_rows)
         self.source_rank = source_rank
         self.local_preference = local_preference
         self.world_size = world_size
@@ -150,22 +134,18 @@ class WaterfillL2Router(TokenRouter):
         if candidates not in _OPTIONS["candidates"][1]:
             raise ValueError(f"WaterfillL2Router.candidates={candidates!r} is not routed or all.")
         self.candidates = candidates
-        self.tile_mode = (
-            _TileWaterfill(
-                tile_rows,
-                source_rank,
-                world_size,
-                experts_per_rank,
-                process_group,
+        self.requires_all_stages = tile_rows > 1
+        self.tile_mode = None
+        if self.requires_all_stages:
+            if world_size > tile_waterfill.MAX_RANKS:
+                raise ValueError(f"waterfill tile mode supports at most {tile_waterfill.MAX_RANKS} EP ranks, got {world_size}.")
+            self.tile_mode = _TileWaterfill(
+                tile_rows, source_rank, world_size, experts_per_rank, process_group,
                 decode_graphs_only=a2a_backend == A2A_MEGAMOE,
             )
-            if tile_rows > 1
-            else None
-        )
-        self.requires_all_stages = self.tile_mode is not None
 
     def prepare_layer(self, snapshot: PlacementSnapshot) -> None:
-        """Tile mode: set up the P2P exchange once (a collective, outside graph capture)."""
+        """Set up the tile exchange once, collectively and outside graph capture."""
 
         if self.tile_mode is None:
             return
@@ -181,28 +161,28 @@ class WaterfillL2Router(TokenRouter):
         request: RoutingRequest,
         policy: RoutingPolicyConfig,
     ) -> RoutingDecision:
-        if self.tile_mode is not None:
-            ready = self.tile_mode.ready()
-            exchanges = ready and self.tile_mode.exchanges(request)
-            decision = self.tile_mode.route(request, policy) if exchanges else None
-            if decision is not None:
-                return decision
-            # One rank, no P2P, a call that does not exchange, or not decode: local row-level Waterfill.
-            request = self.tile_mode.as_local_request(request, warn=not ready and self.world_size > 1)
         topk_ids = request.routed_physical_topk_ids
         if topk_ids is None:
             raise ValueError("WaterfillL2Router requires routed_physical_topk_ids.")
         if not isinstance(topk_ids, Tensor):
             raise TypeError("WaterfillL2Router requires torch.Tensor topk_ids.")
-        routed = request.routed_rank_load
-        if routed is None or not isinstance(routed, Tensor):
-            raise ValueError("WaterfillL2Router requires routed_rank_load as a torch.Tensor.")
-
-        active = request.active_rank_token_count
-        if active is not None and not isinstance(active, Tensor):
-            raise TypeError(
-                "WaterfillL2Router.active_rank_token_count must be a torch.Tensor or None."
-            )
+        if self.tile_mode is not None:
+            shared = self.tile_mode.plan(request, topk_ids)
+            if shared is not None:
+                return RoutingDecision(
+                    routed_physical_topk_ids=topk_ids,
+                    topk_weights=request.topk_weights,
+                    shared_expert_rank=shared,
+                    metadata={"policy": policy.name},
+                )
+            routed = active = None
+        else:
+            routed = request.routed_rank_load
+            active = request.active_rank_token_count
+            if not isinstance(routed, Tensor):
+                raise ValueError("WaterfillL2Router requires routed_rank_load as a torch.Tensor.")
+            if active is not None and not isinstance(active, Tensor):
+                raise TypeError("WaterfillL2Router.active_rank_token_count must be a torch.Tensor or None.")
 
         if topk_ids.numel() == 0:
             return RoutingDecision(
@@ -214,6 +194,16 @@ class WaterfillL2Router(TokenRouter):
                     device=topk_ids.device,
                 ),
                 metadata={"policy": policy.name, "empty": True},
+            )
+
+        if routed is None:
+            # The tile spec requests no rank loads. Count locally only on fallback.
+            placement = request.placement
+            routed = count_routed_per_rank(
+                topk_ids,
+                world_size=self.world_size,
+                experts_per_rank=self.experts_per_rank,
+                physical_to_rank_map=placement.physical_to_rank_map if placement else None,
             )
 
         allow_all_ranks = self.candidates == "all"
@@ -254,11 +244,11 @@ class WaterfillL2Router(TokenRouter):
 
 def _configure(config: RoutingPolicyConfig) -> RoutingPolicySpec:
     tile_rows = tile_rows_option(config)
-    # TODO: read load_view / candidates from ``config`` once a deployment can pass them.
+    candidates = waterfill_option("candidates")
     local = replace(
         ROUTING_POLICY,
         configure=None,
-        build_router=partial(_build_router, candidates=waterfill_option("candidates")),
+        build_router=partial(_build_router, candidates=candidates),
     )
     if tile_rows > 1:
         # Every EP rank must join every exchange, so the orchestrator must call
@@ -266,16 +256,14 @@ def _configure(config: RoutingPolicyConfig) -> RoutingPolicySpec:
         if config.enabled_stages is not None:
             raise ValueError("waterfill tile mode plans decode only by itself; it does not take enabled_stages.")
         return replace(
-            ROUTING_POLICY,
-            configure=None,
+            local,
             rank_load=None,  # counts the routed physical ids itself
             requires_placement_state=True,  # the framework calls prepare_layer, which sets up P2P
-            supported_a2a_backends=(A2A_DEEPEP, A2A_MEGAMOE),
             # Not every rank enters LPLB's collective; UltraEP and METRO with tile mode are untested.
             incompatible_with=frozenset({"lplb", "ultraep", "metro"}),
-            max_ep_size=_tile_max_ranks(),
+            max_ep_size=tile_waterfill.MAX_RANKS,
             supports_concurrent_microbatches=False,  # one P2P epoch per process
-            build_router=partial(_build_router, tile_rows=tile_rows),
+            build_router=partial(_build_router, candidates=candidates, tile_rows=tile_rows),
             fallback=local,
         )
     if waterfill_option("load_view") == "local":
@@ -287,12 +275,6 @@ def _configure(config: RoutingPolicyConfig) -> RoutingPolicySpec:
     )
 
 
-def _tile_max_ranks() -> int:
-    from evenmoe.kernels.tile_waterfill import MAX_RANKS
-
-    return MAX_RANKS
-
-
 def _build_router(
     context: RouterBuildContext, candidates: str | None = None, tile_rows: int = 1
 ) -> WaterfillL2Router:
@@ -302,134 +284,69 @@ def _build_router(
         experts_per_rank=context.experts_per_rank,
         candidates=candidates or waterfill_option("candidates"),
         tile_rows=tile_rows,
-        process_group=getattr(context.collectives, "device_group", None),
+        process_group=getattr(context.collectives, "device_group", None) if tile_rows > 1 else None,
         a2a_backend=context.a2a_backend,
     )
 
 
+@dataclass
 class _TileWaterfill:
-    """Tile mode of :class:`WaterfillL2Router`."""
+    """One exchange shared by all layers of this router. Calls must not overlap."""
 
-    def __init__(
-        self,
-        tile_rows: int,
-        rank: int,
-        num_ranks: int,
-        experts_per_rank: int,
-        process_group: Any,
-        *,
-        decode_graphs_only: bool = False,
-    ):
-        from evenmoe.kernels.tile_waterfill import MAX_RANKS, payload_width
-
-        if num_ranks > MAX_RANKS:
-            raise ValueError(f"waterfill tile mode supports at most {MAX_RANKS} EP ranks, got {num_ranks}.")
-        self.tile_rows = tile_rows
-        self.rank = rank
-        self.num_ranks = num_ranks
-        self.experts_per_rank = experts_per_rank
-        self.width = payload_width(num_ranks * experts_per_rank)
-        self._process_group = process_group
-        # MegaMoE: an idle rank skips TopK in eager forwards, so only exchange
-        # in calls captured into decode CUDA graphs, which every rank replays.
-        self.decode_graphs_only = decode_graphs_only
-        self._set_up = False
-        self._warned = False
-        self.peer_exchange: Any = None  # NVLink P2P buffers; None = local row-level Waterfill
+    tile_rows: int
+    rank: int
+    num_ranks: int
+    experts_per_rank: int
+    process_group: Any
+    decode_graphs_only: bool
+    peer_exchange: PeerExchange | None = field(default=None, init=False)
+    _set_up: bool = field(default=False, init=False)
+    _warned: bool = field(default=False, init=False)
 
     def set_up_exchange(self) -> None:
-        if self._set_up or self.num_ranks == 1 or self._process_group is None:
+        if self._set_up or self.num_ranks == 1 or self.process_group is None:
             return
         from evenmoe.kernels.p2p import create_peer_exchange
-        from evenmoe.kernels.tile_waterfill import warm_up
 
-        self.peer_exchange = create_peer_exchange(self._process_group, width=self.width)
+        width = tile_waterfill.payload_width(self.num_ranks * self.experts_per_rank)
+        self.peer_exchange = create_peer_exchange(self.process_group, width=width)
         if self.peer_exchange is not None:
-            warm_up()
+            tile_waterfill.warm_up()
         self._set_up = True
 
-    def ready(self) -> bool:
-        """Whether the counts can be exchanged (NVLink P2P is set up; never with one rank)."""
-
-        return self.peer_exchange is not None
-
-    def as_local_request(self, request: RoutingRequest, *, warn: bool) -> RoutingRequest:
-        """The request for local row-level Waterfill: this rank's routed load, no global view."""
-
-        from evenmoe.kernels.ops.counting import count_routed_per_rank
-
-        if warn and not self._warned:
-            self._warned = True
-            logger.warning(
-                "waterfill tile mode: no NVLink P2P count exchange (%s), so it routes as local "
-                "row-level Waterfill.",
-                "P2P is unavailable" if self._set_up else "no EP process group, or prepare_layer was not called",
-            )
-        physical = request.routed_physical_topk_ids
-        if not isinstance(physical, Tensor):
-            raise TypeError("waterfill tile mode requires routed_physical_topk_ids as a torch.Tensor.")
-        placement = request.placement
-        if physical.shape[0] == 0:  # the row-level path returns before reading the load
-            return replace(request, routed_rank_load=physical.new_zeros(self.num_ranks, dtype=torch.int64), active_rank_token_count=None)
-        routed = count_routed_per_rank(
-            physical,
-            world_size=self.num_ranks,
-            experts_per_rank=self.experts_per_rank,
-            physical_to_rank_map=None if placement is None else placement.physical_to_rank_map,
-        )
-        return replace(request, routed_rank_load=routed, active_rank_token_count=None)
-
     def exchanges(self, request: RoutingRequest) -> bool:
-        """Whether this call joins the exchange (every rank must decide alike).
+        # MegaMoE can skip eager TopK on idle ranks. Only captured decode runs in lockstep.
+        return not self.decode_graphs_only or (
+            request.stage is RoutingStage.DECODE and torch.cuda.is_current_stream_capturing()
+        )
 
-        With ``decode_graphs_only``, only a call captured into a decode CUDA
-        graph does: every rank replays the same graph, so the exchange stays in
-        step, and no other call advances the exchange's epoch.
-        """
+    def plan(self, request: RoutingRequest, physical: Tensor) -> Tensor | None:
+        """Return shared ranks for decode or None to run local row-level Waterfill."""
+        if self.peer_exchange is None:
+            if self.num_ranks > 1 and not self._warned:
+                logger.warning(
+                    "waterfill tile mode: no NVLink P2P count exchange (%s), using local row-level Waterfill.",
+                    "P2P unavailable" if self._set_up else "no EP group or prepare_layer was not called",
+                )
+                self._warned = True
+            return None
+        if not self.exchanges(request):
+            return None
 
-        if not self.decode_graphs_only:
-            return True
-        return request.stage is RoutingStage.DECODE and torch.cuda.is_current_stream_capturing()
-
-    def route(self, request: RoutingRequest, policy: RoutingPolicyConfig) -> RoutingDecision | None:
-        """The tile plan, or None when this rank is not decoding.
-
-        Every rank exchanges on every exchanging call, whatever its stage, so
-        the exchange stays in step. A rank with rows that is not decoding flags
-        its row, which keeps every rank's rows local for that call (always
-        valid); it then routes as local row-level Waterfill (None). An idle
-        rank (no rows, or stage ``idle`` with padding rows) does not veto the plan.
-        """
-
-        from evenmoe.kernels.tile_waterfill import count_and_exchange, plan_and_assign
-
-        physical = request.routed_physical_topk_ids
-        if not isinstance(physical, Tensor):
-            raise TypeError("waterfill tile mode requires routed_physical_topk_ids as a torch.Tensor.")
+        # DeepEP must exchange before checking the stage. Only ranks with real
+        # non-decode rows veto the plan, even if an idle rank has padding.
         decoding = request.stage is RoutingStage.DECODE
-        rows, status = count_and_exchange(
-            physical,
-            self.num_ranks * self.experts_per_rank,
+        rows, status = tile_waterfill.count_and_exchange(
+            physical, self.num_ranks * self.experts_per_rank,
             0 if request.stage is RoutingStage.IDLE else request.token_count,
-            self.peer_exchange,
-            keep_local=not decoding,
+            self.peer_exchange, keep_local=not decoding,
         )
         if not decoding:
             return None
-        shared_rank = plan_and_assign(
-            rows.view(self.num_ranks, -1),
-            num_local_physical=self.experts_per_rank,
-            rank=self.rank,
-            num_tokens=physical.shape[0],
-            tile_rows=self.tile_rows,
-            status=status,
+        return tile_waterfill.plan_and_assign(
+            rows, num_local_physical=self.experts_per_rank, rank=self.rank,
+            num_tokens=physical.shape[0], tile_rows=self.tile_rows, status=status,
             out_dtype=physical.dtype,
-        )
-        return RoutingDecision(
-            routed_physical_topk_ids=physical,
-            topk_weights=request.topk_weights,
-            shared_expert_rank=shared_rank,
-            metadata={"policy": policy.name},
         )
 
 

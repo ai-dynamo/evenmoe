@@ -28,16 +28,15 @@ import traceback
 import _waterfill_tile_reference as ref
 import torch
 import torch.distributed as dist
+from _waterfill_tile_reference import PER, TILES, K, snapshot
 
 from evenmoe import MoELoadBalancer
 from evenmoe.adapters.sglang.routing import to_routing_request, to_sglang_routing_output
 from evenmoe.core.routing_pipeline import RoutingPipeline
-from evenmoe.core.types import PlacementSnapshot, RoutingPolicyConfig
+from evenmoe.core.types import RoutingPolicyConfig
 from evenmoe.kernels.p2p import create_peer_exchange
 from evenmoe.kernels.tile_waterfill import count_and_exchange, payload_width, plan_and_assign
 
-K, PER = 8, 32
-TILES = (1, 8, 16, 24, 32, 64, 128)
 RSF = 2.5
 
 
@@ -59,11 +58,7 @@ class WithGroup:
 
 
 def batch(seed, n, experts, device):
-    if n == 0:
-        return torch.zeros(0, K, dtype=torch.int32, device=device)
-    g = torch.Generator().manual_seed(seed)
-    hot = torch.rand(experts, generator=g) ** 3
-    return torch.stack([torch.multinomial(hot, K, generator=g) for _ in range(n)]).to(torch.int32).to(device)
+    return ref.batch(seed, n, experts).to(device=device, dtype=torch.int32)
 
 
 def all_gather_rows(row):
@@ -85,6 +80,21 @@ def check_k2(gathered, status, want, me, p, n, tile):
     received = torch.bincount(shared[shared >= 0].to(torch.int64), minlength=dist.get_world_size())
     dist.all_reduce(received)
     assert received.cpu().tolist() == want_plan[0].tolist(), "the ranks' splits must add up to the same quotas"
+
+
+def capture(run):
+    stream = torch.cuda.Stream()
+    stream.wait_stream(torch.cuda.current_stream())
+    with torch.cuda.stream(stream):
+        run()
+    torch.cuda.current_stream().wait_stream(stream)
+    torch.cuda.synchronize()
+    dist.barrier()
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        result = run()
+    dist.barrier()
+    return graph, result
 
 
 def section_a(me, ranks, dev, group):
@@ -110,17 +120,7 @@ def section_a(me, ranks, dev, group):
         rows, status = count_and_exchange(x_buf, p, nv_buf, ex)
         return rows, status, plan_and_assign(rows, num_local_physical=PER, rank=me, num_tokens=160, tile_rows=24, status=status)
 
-    stream = torch.cuda.Stream()
-    stream.wait_stream(torch.cuda.current_stream())
-    with torch.cuda.stream(stream):
-        run()
-    torch.cuda.current_stream().wait_stream(stream)
-    torch.cuda.synchronize()
-    dist.barrier()
-    graph = torch.cuda.CUDAGraph()
-    with torch.cuda.graph(graph):
-        g_rows, g_status, g_shared = run()
-    dist.barrier()
+    graph, (g_rows, g_status, g_shared) = capture(run)
     for step in range(10):
         n = nv_for(step, me, ranks) % 150
         x = batch(77 * step + me, 160, p, dev)
@@ -156,17 +156,6 @@ def section_a(me, ranks, dev, group):
     want = all_gather_rows(ref.count_rows(x, p, 20).to(dev))
     assert int(status.item()) == 0 and torch.equal(rows, want), "the next call is back in step"
     return checked
-
-
-def snapshot(ranks, device):
-    p = ranks * PER
-    p2l = torch.randperm(p, generator=torch.Generator().manual_seed(3))
-    inv = torch.argsort(p2l).to(torch.int32)
-    return PlacementSnapshot(
-        layer_id=0, num_logical_experts=p, num_physical_experts=p, ep_size=ranks, num_local_physical_experts=PER,
-        physical_to_logical_map=p2l.to(device), logical_to_physical_candidates=inv[:, None].to(torch.int64).to(device),
-        logical_to_physical_count=torch.ones(p, dtype=torch.int64, device=device), default_physical_for_logical=inv.to(device),
-    )
 
 
 def section_b(me, ranks, dev, group):
@@ -242,17 +231,7 @@ def section_b(me, ranks, dev, group):
         dec = lb.route_tokens(req)
         return dec, to_sglang_routing_output(dec, num_routed_experts=p, world_size=ranks, routed_scaling_factor=RSF)
 
-    stream = torch.cuda.Stream()
-    stream.wait_stream(torch.cuda.current_stream())
-    with torch.cuda.stream(stream):
-        run()
-    torch.cuda.current_stream().wait_stream(stream)
-    torch.cuda.synchronize()
-    dist.barrier()
-    graph = torch.cuda.CUDAGraph()
-    with torch.cuda.graph(graph):
-        g_dec, g_out = run()
-    dist.barrier()
+    graph, (g_dec, g_out) = capture(run)
     for step in range(10):
         n = nv_for(step, me, ranks) % 90
         x = batch(31 * step + me, 96, p, dev)
@@ -283,7 +262,7 @@ def section_c(me, ranks, dev, group):
     lb.on_placement_committed(snap)
     tile_mode = lb._routing_policies["waterfill"].tile_mode
     assert tile_mode.decode_graphs_only and tile_mode.peer_exchange is not None
-    tile_mode.peer_exchange = create_peer_exchange(group, width=tile_mode.width, timeout_ms=50)
+    tile_mode.peer_exchange.timeout_ns = 50_000_000  # shorten the deliberate timeout test
     state = tile_mode.peer_exchange.state
 
     def request(x, w, nv, stage):
@@ -308,19 +287,12 @@ def section_c(me, ranks, dev, group):
     x_buf = torch.full((96, K), -1, dtype=torch.int32, device=dev)
     w_buf = torch.rand(96, K, device=dev)
     nv_buf = torch.zeros(1, dtype=torch.int32, device=dev)
-    stream = torch.cuda.Stream()
-    stream.wait_stream(torch.cuda.current_stream())
-    with torch.cuda.stream(stream):
-        lb.route_tokens(request(x_buf, w_buf, nv_buf, "decode"))
-    torch.cuda.current_stream().wait_stream(stream)
-    torch.cuda.synchronize()
-    dist.barrier()
-    graph = torch.cuda.CUDAGraph()
-    with torch.cuda.graph(graph):
-        g_shared = lb.route_tokens(request(x_buf, w_buf, nv_buf, "decode")).shared_expert_rank
-    torch.cuda.synchronize()
+
+    def run():
+        return lb.route_tokens(request(x_buf, w_buf, nv_buf, "decode")).shared_expert_rank
+
+    graph, g_shared = capture(run)
     assert state.tolist() == [0, 0], "capture runs nothing"
-    dist.barrier()
 
     def replay(step, eager_rank=None):
         n = nv_for(step, me, ranks) % 90

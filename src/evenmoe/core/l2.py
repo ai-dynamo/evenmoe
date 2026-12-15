@@ -36,7 +36,7 @@ class RoutingCollectives(Protocol):
     times as large.
 
     A transport may also expose ``device_group``, the EP ``torch.distributed``
-    process group; Waterfill's tile mode sets up its NVLink P2P exchange on it.
+    process group, for routers that set up their own exchanges.
     """
 
     @property
