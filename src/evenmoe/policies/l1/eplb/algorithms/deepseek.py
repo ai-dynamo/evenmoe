@@ -81,8 +81,10 @@ def _greedy_packing(
         picked[k] = pack
         ranks[k] = rank
     picked = picked.t() - pack_base.unsqueeze(-1)
-    pack_index = torch.empty_like(picked).scatter_(-1, order, picked)
-    rank_in_pack = torch.empty_like(picked).scatter_(-1, order, ranks.t())
+    # Allocate the outputs row-major: ``picked`` is a transpose, and
+    # ``empty_like`` would copy its column-major strides.
+    pack_index = torch.empty(order.shape, dtype=torch.int64).scatter_(-1, order, picked)
+    rank_in_pack = torch.empty(order.shape, dtype=torch.int64).scatter_(-1, order, ranks.t())
     return pack_index, rank_in_pack
 
 

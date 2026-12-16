@@ -193,6 +193,8 @@ def test_balanced_packing_matches_reference_greedy(num_layers, num_items, num_pa
     expected_pack_index, expected_rank_in_pack = _reference_greedy_packing(weight, num_packs)
 
     assert pack_index.dtype == torch.int64 and rank_in_pack.dtype == torch.int64
+    assert pack_index.is_contiguous() and rank_in_pack.is_contiguous()
+    pack_index.view(-1), rank_in_pack.view(-1)
     assert torch.equal(pack_index, expected_pack_index)
     assert torch.equal(rank_in_pack, expected_rank_in_pack)
 
