@@ -8,6 +8,9 @@ buffer on one device, each rank's launch on its own stream). The multi-GPU
 test is ``tests/multigpu_waterfill_tile.py`` (torchrun).
 """
 
+from dataclasses import replace
+from unittest.mock import Mock
+
 import _waterfill_tile_reference as ref
 import pytest
 import torch
@@ -76,6 +79,21 @@ def test_only_nonempty_ranks_can_veto_the_plan():
 # --------------------------------------------------- spec, knobs, composition
 
 
+def _balancer(tile_rows, *, rank=0, **kwargs):
+    policy = RoutingPolicyConfig("waterfill", metadata={"tile_rows": tile_rows})
+    pipeline = RoutingPipeline.from_value(["static", policy])
+    return MoELoadBalancer.from_algorithm(
+        pipeline, ep_size=R, source_rank=rank, experts_per_rank=PER, **kwargs
+    )
+
+
+def _request(ids, **kwargs):
+    return RoutingRequest(
+        layer_id=0, logical_topk_ids=ids, topk_weights=torch.ones_like(ids, dtype=torch.float32),
+        **kwargs,
+    )
+
+
 @pytest.mark.parametrize("metadata", [{}, {"tile_rows": 1}])
 @pytest.mark.parametrize("load_view", ["global", "local"])
 @pytest.mark.parametrize("candidates", ["routed", "all"])
@@ -93,33 +111,35 @@ def test_row_mode_preserves_waterfill_options(monkeypatch, metadata, load_view, 
     assert router.tile_rows == 1 and router.candidates == candidates
 
 
-def _waterfill_spec(algorithm):
-    return RoutingPipeline.from_value(algorithm).spec_for("waterfill")
-
-
 def test_tile_mode_capabilities_knobs_and_composition(monkeypatch):
     monkeypatch.setenv("EVENMOE_WATERFILL_TILE_ROWS", "24")
-    spec = ROUTING_POLICY.resolve(RoutingPolicyConfig("waterfill"))
+    pipeline = RoutingPipeline.from_value("static+waterfill")
+    spec = pipeline.spec_for("waterfill")
     assert spec.rank_load is None
-    assert spec.requires_placement_state  # so the framework calls prepare_layer
-    assert RoutingPipeline.from_value("static+waterfill").capabilities.requires_placement_state
-    assert spec.supported_a2a_backends == ("deepep", "megamoe") and not spec.supports_concurrent_microbatches
-    assert _waterfill_spec("static+waterfill").rank_load is None
-    for algorithm in ("lplb+waterfill", "ultraep+waterfill", "metro+waterfill"):  # fall back to local row-level Waterfill
-        assert _waterfill_spec(algorithm).rank_load == "local"
-    collectives = object()  # never called: tile mode exchanges over P2P on collectives.device_group
+    assert spec.requires_placement_state and pipeline.capabilities.requires_placement_state
+    assert spec.supported_a2a_backends == ("deepep", "megamoe")
+    assert not spec.supports_concurrent_microbatches
+    for algorithm in ("lplb+waterfill", "ultraep+waterfill", "metro+waterfill"):
+        assert RoutingPipeline.from_value(algorithm).spec_for("waterfill").rank_load == "local"
     lb = MoELoadBalancer.from_algorithm(
-        "waterfill", ep_size=R, source_rank=1, experts_per_rank=PER, collectives=collectives, a2a_backend="deepep"
+        pipeline, ep_size=R, source_rank=1, experts_per_rank=PER, collectives=object(), a2a_backend="deepep"
     )
     assert lb._routing_policies["waterfill"].tile_rows == 24
     assert ROUTING_POLICY.resolve(RoutingPolicyConfig("waterfill", metadata={"tile_rows": 1})).rank_load == "global"
 
 
-def test_tile_mode_without_collectives_routes_as_local_row_level_waterfill(monkeypatch):
-    monkeypatch.setenv("EVENMOE_WATERFILL_TILE_ROWS", "64")
-    lb = MoELoadBalancer.from_algorithm("waterfill", ep_size=R, source_rank=1, experts_per_rank=PER, collectives=None)
-    lb.on_placement_committed(_snapshot("cpu"))
+def test_tile_mode_without_collectives_uses_the_placement_rank_map(monkeypatch):
+    monkeypatch.setenv("WATERFILL_CANDIDATES", "all")
+    lb = _balancer(64)
+    snap = replace(ref.snapshot(R, "cpu"), physical_to_rank_map=list(range(R)) * PER)
+    lb.on_placement_committed(snap)
     assert lb._routing_policies["waterfill"].peer_exchange is None
+
+    select = Mock(return_value=torch.zeros(3, dtype=torch.int64))
+    monkeypatch.setattr("evenmoe.policies.l2.waterfill.waterfill_select", select)
+    decision = lb.route_tokens(_request(_batch(7, 3), placement=snap, stage=RoutingStage.DECODE))
+    ranks = decision.routed_physical_topk_ids.flatten() % R
+    assert torch.equal(select.call_args.kwargs["routed_load"], torch.bincount(ranks, minlength=R))
 
 
 @pytest.mark.parametrize("backend", ["deepep", "megamoe", None])
@@ -142,8 +162,7 @@ def test_exchange_participation_by_stage(monkeypatch, backend, n):
         monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda capture=capture: capture)
         for stage in (None, *RoutingStage):
             calls.clear()
-            req = RoutingRequest(layer_id=0, logical_topk_ids=x, topk_weights=torch.rand(n, K),
-                                 stage=stage, token_count=n)
+            req = _request(x, stage=stage, token_count=n)
             decoding = stage is RoutingStage.DECODE
             exchange = backend != "megamoe" or (capture and decoding)
             assert (router._route_tiles(req, x) is x) == (exchange and decoding)
@@ -171,38 +190,25 @@ def test_tile_mode_config_errors(monkeypatch):
         ROUTING_POLICY.resolve(RoutingPolicyConfig("waterfill"))
 
 
-@pytest.mark.parametrize("stage", [RoutingStage.DECODE, RoutingStage.PREFILL, RoutingStage.IDLE])
-def test_tile_mode_rejects_per_call_stage_filters_before_running_or_skipping(monkeypatch, stage):
-    tiled = RoutingPolicyConfig("waterfill", metadata={"tile_rows": 64})
-    lb = MoELoadBalancer.from_algorithm(
-        RoutingPipeline.from_value(["static", tiled]), ep_size=R, source_rank=0,
-        experts_per_rank=PER, collectives=object(), a2a_backend="deepep",
-    )
-    # An override need not repeat the tile size used to build the router.
+def _stage_filtered_request(stage):
+    # A per-call override need not repeat the tile size used to build the router.
     gated = RoutingPolicyConfig("waterfill", enabled_stages=frozenset({RoutingStage.DECODE}))
     x = _batch(7, 0 if stage is RoutingStage.IDLE else 1)
-    req = RoutingRequest(
-        layer_id=0, logical_topk_ids=x, topk_weights=torch.ones_like(x, dtype=torch.float32),
-        placement=_snapshot("cpu"), stage=stage, policies=("static", gated),
-    )
+    return _request(x, placement=ref.snapshot(R, "cpu"), stage=stage, policies=("static", gated))
 
-    def unexpected_route(request, policy):
-        pytest.fail("A decoding rank would start the exchange while its peers skip it")
 
-    monkeypatch.setattr(lb._routing_policies["waterfill"], "route_tokens", unexpected_route)
+@pytest.mark.parametrize("stage", [RoutingStage.DECODE, RoutingStage.PREFILL, RoutingStage.IDLE])
+def test_tile_mode_rejects_per_call_stage_filters_before_running_or_skipping(monkeypatch, stage):
+    lb = _balancer(64, collectives=object(), a2a_backend="deepep")
+    route = Mock()
+    monkeypatch.setattr(lb._routing_policies["waterfill"], "route_tokens", route)
     with pytest.raises(ValueError, match="enabled_stages"):
-        lb.route_tokens(req)
+        lb.route_tokens(_stage_filtered_request(stage))
+    route.assert_not_called()
 
 
-def test_row_level_waterfill_still_accepts_per_call_stage_filters(monkeypatch):
-    monkeypatch.setenv("EVENMOE_WATERFILL_TILE_ROWS", "1")
-    lb = MoELoadBalancer.from_algorithm("waterfill", ep_size=R, source_rank=0, experts_per_rank=PER)
-    gated = RoutingPolicyConfig("waterfill", enabled_stages=frozenset({RoutingStage.DECODE}))
-    x = _batch(7, 1)
-    decision = lb.route_tokens(RoutingRequest(
-        layer_id=0, logical_topk_ids=x, topk_weights=torch.ones_like(x, dtype=torch.float32),
-        placement=_snapshot("cpu"), stage=RoutingStage.PREFILL, policies=("static", gated),
-    ))
+def test_row_level_waterfill_still_accepts_per_call_stage_filters():
+    decision = _balancer(1).route_tokens(_stage_filtered_request(RoutingStage.PREFILL))
     assert decision.metadata["skipped_policies"] == ("waterfill",)
 
 
@@ -218,20 +224,11 @@ def test_tile_mode_rejects_more_than_32_ranks_before_building(monkeypatch):
 
 
 @pytest.mark.parametrize("tile", [1, 64])
-def test_only_row_mode_requests_rank_load(monkeypatch, tile):
-    monkeypatch.setenv("EVENMOE_WATERFILL_TILE_ROWS", str(tile))
-    lb = MoELoadBalancer.from_algorithm("waterfill", ep_size=R, source_rank=0, experts_per_rank=PER)
-    calls = []
-
-    def counter(physical, placement, policy):
-        calls.append(policy.name)
-        return torch.zeros(R, dtype=torch.int64)
-
-    lb._rank_load_counter = counter
-    x = _batch(3, 0)
-    lb.route_tokens(RoutingRequest(layer_id=0, logical_topk_ids=x, topk_weights=torch.rand(0, K),
-                                   placement=_snapshot("cpu")))
-    assert calls == (["waterfill"] if tile == 1 else [])
+def test_only_row_mode_requests_rank_load(tile):
+    lb = _balancer(tile)
+    lb._rank_load_counter = Mock(return_value=torch.zeros(R, dtype=torch.int64))
+    lb.route_tokens(_request(_batch(3, 0), placement=ref.snapshot(R, "cpu")))
+    assert lb._rank_load_counter.call_count == (1 if tile == 1 else 0)
 
 
 def test_create_peer_exchange_checks_its_arguments_and_needs_an_initialized_group():
@@ -252,7 +249,7 @@ def test_single_rank_tile_mode_routes_as_row_level_waterfill_without_warning(mon
     router.prepare_layer(ref.snapshot(1, "cpu"))
     assert router.peer_exchange is None
     x = _batch(5, 6, PER).cuda()
-    req = RoutingRequest(layer_id=0, logical_topk_ids=x, topk_weights=torch.rand(6, K).cuda(), routed_physical_topk_ids=x, stage=RoutingStage.DECODE)
+    req = _request(x, routed_physical_topk_ids=x, stage=RoutingStage.DECODE)
     with caplog.at_level("WARNING"):
         dec = router.route_tokens(req, RoutingPolicyConfig("waterfill"))
     assert dec.shared_expert_rank.tolist() == [0] * 6 and "no NVLink P2P" not in caplog.text
@@ -377,26 +374,19 @@ def test_the_exchange_epoch_wraps_around():
         assert all(int(ex.state[0].item()) == (0xFFFE + call) & 0xFFFF for ex in exchanges)
 
 
-def _snapshot(device):
-    return ref.snapshot(R, device)
-
-
 @cuda
 @pytest.mark.parametrize("with_peers", [True, False])
 def test_fallback_matches_local_row_waterfill(monkeypatch, with_peers):
     monkeypatch.setenv("WATERFILL_LOAD_VIEW", "local")
-    monkeypatch.setenv("EVENMOE_WATERFILL_TILE_ROWS", "1")
-    row = MoELoadBalancer.from_algorithm("waterfill", ep_size=R, source_rank=3, experts_per_rank=PER)
-    monkeypatch.setenv("EVENMOE_WATERFILL_TILE_ROWS", "64")
-    tile = MoELoadBalancer.from_algorithm("waterfill", ep_size=R, source_rank=3, experts_per_rank=PER)
+    row = _balancer(1, rank=3)
+    tile = _balancer(64, rank=3)
     if with_peers:
         tile._routing_policies["waterfill"].peer_exchange = object()
         monkeypatch.setattr(twf, "route", lambda *args, **kwargs: (None, None, None))
     x = _batch(50, 20).cuda()
-    snap = _snapshot("cuda")
+    snap = ref.snapshot(R, "cuda")
     for stage in (None, *RoutingStage):
         if with_peers and stage is RoutingStage.DECODE:
             continue
-        req = RoutingRequest(layer_id=0, logical_topk_ids=x, topk_weights=torch.rand(20, K, device="cuda"),
-                             placement=snap, stage=stage)
+        req = _request(x, placement=snap, stage=stage)
         assert torch.equal(tile.route_tokens(req).shared_expert_rank, row.route_tokens(req).shared_expert_rank)

@@ -214,22 +214,22 @@ class WaterfillL2Router(TokenRouter):
 
         if routed is None:
             # Tile mode requests no rank loads. Count locally only on fallback.
-            placement = request.placement
+            rank_map = request.placement.physical_to_rank_map if request.placement else None
+            if rank_map is not None and not isinstance(rank_map, Tensor):
+                rank_map = torch.as_tensor(rank_map, device=topk_ids.device)
             routed = count_routed_per_rank(
                 topk_ids,
                 world_size=self.world_size,
                 experts_per_rank=self.experts_per_rank,
-                physical_to_rank_map=placement.physical_to_rank_map if placement else None,
+                physical_to_rank_map=rank_map,
             )
 
         allow_all_ranks = self.candidates == "all"
+        rank_load = routed_load = routed
         if active is not None:
             # Global view: rank_load scores, routed_load sets the fill level.
             rank_load = routed + active
-            routed_load = routed
-        elif allow_all_ranks:
-            rank_load = routed_load = routed
-        else:
+        elif not allow_all_ranks:
             # Local view estimate: this rank's load stands in for every rank's.
             routed_load = routed.to(torch.int64) * self.world_size
             rank_load = routed_load + int(topk_ids.shape[0])
