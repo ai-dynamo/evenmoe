@@ -165,10 +165,8 @@ class WaterfillL2Router(TokenRouter):
         decode = request.stage is RoutingStage.DECODE
         if self._graphs_only and not (decode and torch.cuda.is_current_stream_capturing()):
             return None
-        # A nonempty prefill rank vetoes the plan. Keep its token count
-        # but pass zero TopK columns to skip the unused histogram.
         shared, _, _ = tile_waterfill.route(
-            ids if decode else ids[:, :0],
+            ids,
             self._num_physical,
             0 if request.stage is RoutingStage.IDLE else request.token_count,
             self.peer_exchange,

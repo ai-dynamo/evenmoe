@@ -123,16 +123,17 @@ def test_tile_mode_without_collectives_routes_as_local_row_level_waterfill(monke
 
 
 @pytest.mark.parametrize("backend", ["deepep", "megamoe", None])
-def test_exchange_participation_by_stage(monkeypatch, backend):
+@pytest.mark.parametrize("n", [0, 1, 4])
+def test_exchange_participation_by_stage(monkeypatch, backend, n):
     router = WaterfillL2Router(
         source_rank=1, world_size=R, experts_per_rank=PER, tile_rows=64, a2a_backend=backend,
     )
     router.peer_exchange = object()
-    x = _batch(7, 4)
+    x = _batch(7, n)
     calls = []
 
     def record(ids, p, count, exchange, tile, *, keep_local):
-        assert ids.shape == (4, 0 if keep_local else K)
+        assert ids.shape == x.shape  # Older TVM-FFI rejects zero-width views.
         calls.append((count, keep_local))
         return x, None, None
 
@@ -141,12 +142,12 @@ def test_exchange_participation_by_stage(monkeypatch, backend):
         monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda capture=capture: capture)
         for stage in (None, *RoutingStage):
             calls.clear()
-            req = RoutingRequest(layer_id=0, logical_topk_ids=x, topk_weights=torch.rand(4, K),
-                                 stage=stage, token_count=4)
+            req = RoutingRequest(layer_id=0, logical_topk_ids=x, topk_weights=torch.rand(n, K),
+                                 stage=stage, token_count=n)
             decoding = stage is RoutingStage.DECODE
             exchange = backend != "megamoe" or (capture and decoding)
             assert (router._route_tiles(req, x) is x) == (exchange and decoding)
-            count = 0 if stage is RoutingStage.IDLE else 4
+            count = 0 if stage is RoutingStage.IDLE else n
             assert calls == ([(count, not decoding)] if exchange else [])
 
 
@@ -306,8 +307,6 @@ def test_fused_route_matches_host_plan(tile, ranks, per):
         dtype = torch.int32 if step else torch.int64
         xs = [_batch(31 * step + r, n + 2, p).to(device="cuda", dtype=dtype) for r, n in enumerate(nv)]
         flags = [r == (1 if step == 2 else 0) for r in range(ranks)]
-        # Non-decode ranks send their token count without counting TopK slots.
-        xs = [x[:, :0] if flag else x for x, flag in zip(xs, flags)]
         outs = _exchange_all(exchanges, streams, xs, experts=p, tile=tile, nv=nv, flags=flags)
         want = torch.stack([ref.count_rows(x, p, n, f) for x, n, f in zip(xs, nv, flags)])
         plan = ref.plan(want, tile, num_physical=p)

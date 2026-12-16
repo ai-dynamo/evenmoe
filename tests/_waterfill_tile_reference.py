@@ -46,10 +46,11 @@ def count_rows(physical_ids, num_physical, token_count, keep_local=False):
     if isinstance(token_count, torch.Tensor):
         token_count = token_count.flatten()[0] if token_count.numel() else None
     nv = len(ids) if token_count is None else max(0, min(int(token_count), len(ids)))
-    flat = ids[:nv].reshape(-1)
-    flat = flat[(flat >= 0) & (flat < num_physical)]
     out = torch.zeros(payload_width(num_physical), dtype=torch.int32)
-    out[:num_physical] = torch.bincount(flat, minlength=num_physical).to(torch.int32)
+    if not keep_local:
+        flat = ids[:nv].reshape(-1)
+        flat = flat[(flat >= 0) & (flat < num_physical)]
+        out[:num_physical] = torch.bincount(flat, minlength=num_physical).to(torch.int32)
     out[num_physical] = nv
     out[num_physical + 1] = int(bool(keep_local))
     return out

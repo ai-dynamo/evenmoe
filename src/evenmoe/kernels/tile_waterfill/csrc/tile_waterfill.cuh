@@ -228,8 +228,10 @@ __global__ void __launch_bounds__(kTwfThreads) tile_waterfill_kernel(
     payload[j] = j == num_physical ? static_cast<int>(nv) : (j == num_physical + 1 ? keep_local : 0);
   }
   __syncthreads();
+  // Non-decode ranks still exchange nv and keep_local, but need no histogram.
+  const int64_t slots = keep_local ? 0 : nv * top_k;
 #pragma unroll 2
-  for (int64_t e = tid; e < nv * top_k; e += kTwfThreads) {
+  for (int64_t e = tid; e < slots; e += kTwfThreads) {
     const int64_t p = static_cast<int64_t>(ids[e]);
     if (p >= 0 && p < num_physical) atomicAdd(&payload[p], 1);
   }

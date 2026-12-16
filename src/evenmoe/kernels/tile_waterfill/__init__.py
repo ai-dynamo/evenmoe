@@ -63,9 +63,9 @@ def route(
 ) -> tuple[Tensor, Tensor, Tensor]:
     """Return shared ranks, exchanged counts and exchange status.
 
-    Non-decode ranks set keep_local and get an empty rank tensor. A nonempty
-    such rank vetoes the plan for all decoding ranks. A missing or empty
-    token count means all rows are valid.
+    Non-decode ranks set keep_local, send zero expert counts and get an
+    empty rank tensor. Their valid token count still vetoes the plan if
+    positive. A missing or empty token count means all rows are valid.
     """
     device = physical_ids.device
     ids = (
