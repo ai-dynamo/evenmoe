@@ -188,8 +188,9 @@ row-level Waterfill.
 
 Supported on single-node SGLang deployments with NVLink P2P,
 DeepEP or MegaMoE (decode CUDA graphs), and up to 32 EP ranks.
-Requires SM80+ and no overlapping microbatches. Unsupported routing
-combinations fall back to local row-level Waterfill.
+Requires SM80+ and no overlapping microbatches.
+Use `--moe-load-balancer-algorithm waterfill` for tile mode.
+Combinations with LPLB, UltraEP or METRO fall back to local row-level Waterfill.
 
 ### vLLM
 
