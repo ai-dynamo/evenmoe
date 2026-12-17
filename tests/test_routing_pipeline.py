@@ -280,6 +280,19 @@ def test_dynamic_is_rank_invariant_without_a2a_dispatch():
 
 
 @pytest.mark.unit
+@pytest.mark.parametrize("algorithm", ["static", "dynamic_random", "dynamic"])
+def test_per_rank_replica_picks_are_allowed_without_redundant_experts(algorithm):
+    """With no redundant experts each expert has one physical copy, so every
+    rank picks the same one even under A2A ``none``."""
+    assert (
+        RoutingPipeline.from_value(algorithm).is_applicable(
+            ExpertDeploymentConfig(num_redundant_experts=0, ep_size=8, a2a_backend=A2A_NONE)
+        )
+        is None
+    )
+
+
+@pytest.mark.unit
 @pytest.mark.parametrize(
     "deployment",
     [

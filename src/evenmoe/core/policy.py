@@ -163,7 +163,9 @@ class RoutingPolicySpec:
     per-rank dispatch map) is not, and it cannot run where every rank computes
     the MoE over the same tokens (:data:`A2A_NONE` with more than one EP rank):
     a replica would be computed on zero or two ranks and the token's
-    contribution from that expert dropped or doubled by the sum.
+    contribution from that expert dropped or doubled by the sum. Without
+    redundant experts every expert has one physical copy, so all ranks pick it
+    and the check does not apply.
 
     ``fallback`` is the declaration to run instead when this one cannot: an
     ``incompatible_with`` policy is selected, or (for ``rank_load="global"``)
@@ -235,6 +237,7 @@ class RoutingPolicySpec:
         if (
             not self.rank_invariant
             and deployment.a2a_backend == A2A_NONE
+            and deployment.num_redundant_experts > 0
             and deployment.ep_size is not None
             and deployment.ep_size > 1
         ):
