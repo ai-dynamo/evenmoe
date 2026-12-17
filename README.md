@@ -46,7 +46,7 @@ Support below refers to EvenMoE's `main`-branch adapters; serving requires the c
 | | LPLB | ✅ | ✅ |
 | | METRO | ✅ | ✅¹ |
 | | Waterfill | ✅ | ✅ |
-| | Waterfill, tile mode (`tile_rows` > 1) | 🚧² | ❌ |
+| | Waterfill, tile mode (`tile_rows` > 1) | ✅² | ❌ |
 | | UltraEP | ✅ | ✅ |
 | | LPLB + Waterfill | ✅ | ✅ |
 | | UltraEP + Waterfill | ✅ | ✅ |
