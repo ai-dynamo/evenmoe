@@ -73,8 +73,7 @@ class GlobalLogicalCountConsumer(Protocol):
 class TokenRouter(Protocol):
     """One framework-neutral policy in the ordered L2 pipeline.
 
-    A router may set ``requires_all_stages = True`` to reject stage filters,
-    including per-call overrides that could make some ranks skip an exchange.
+    Set ``requires_all_stages = True`` to disallow stage filtering.
     """
 
     phase: RoutingPhase
