@@ -55,7 +55,7 @@ Compose L2 policies with `+`, for example `lplb+waterfill` or `ultraep+waterfill
 
 ### Waterfill options
 
-Two environment variables shape Waterfill. Set them in the serving framework's environment; the defaults need no setting.
+Two environment variables shape row-level Waterfill. Set them in the serving framework's environment; the defaults need no setting.
 
 - `WATERFILL_LOAD_VIEW`: `global` (default) balances against every rank's load, gathered with one all-reduce per MoE layer; `local` uses this rank's own load and no collective. `global` falls back to `local` with a warning after LPLB, without a collectives adapter, and on MegaMoE.
 - `WATERFILL_CANDIDATES`: `routed` (default) sends a token's shared expert only to its own rank or a rank its routed experts already go to; `all` allows any rank.
@@ -69,7 +69,7 @@ Prefill change versus EPLB, 8 × H20, SGLang TP8/EP8 + DeepEP, three rounds (sam
 | `local` + `routed` | −0.28% / −0.25%; +4.01% / +3.27% | −0.08% / −0.04%; +3.79% / +3.60% |
 | `local` + `all` | −0.57% / −0.60%; +4.03% / +3.30% | −0.50% / −0.34%; +3.93% / +3.67% |
 
-Waterfill slows decode in every combination (GLM-5.3 TPOT +5% to +12% over EPLB at concurrency 8 and 64), so enable it on prefill instances only.
+Row-level Waterfill slows decode in every tested combination (GLM-5.3 TPOT +5% to +12% over EPLB at concurrency 8 and 64), so enable it on prefill instances only.
 
 ¹ METRO acts on decode steps and needs the vLLM integration's METRO decode-routing fixes. In vLLM it helps only at small decode batches: on DeepSeek-V3 EP8 (H20) with 64 redundant experts it lowered TPOT by 4.4% at 1 request per rank and raised it from 16 requests per rank. These measurements predate bounded repair. See [vLLM](#vllm).
 
@@ -181,13 +181,15 @@ LPLB requires redundant replicas (`--ep-num-redundant-experts > 0`) and a record
 
 #### Waterfill tile mode (decode)
 
-Grouped GEMM processes whole tiles. To place shared-expert rows by tile count during decode, set `EVENMOE_WATERFILL_TILE_ROWS` to the kernel's `BLOCK_M` (e.g. 64 for DeepGEMM on SM90). Policy metadata `tile_rows` overrides the environment. The default `1` keeps row-level Waterfill.
+Tile-aware Waterfill balances shared-expert computation by GEMM tile
+count during decode. Set `EVENMOE_WATERFILL_TILE_ROWS` to the kernel's
+`BLOCK_M` (e.g. `64` for DeepGEMM on SM90). The default `1` keeps
+row-level Waterfill.
 
-- Use up to 32 EP ranks on one SM80+ host with NVLink P2P and no two-batch overlap. Cross-host groups fall back to local row-level routing even within one NVLink domain.
-- **DeepEP** requires every rank to join each exchange, including idle ranks with an empty batch. Only decode ranks count expert assignments. A nonempty prefill batch keeps decode rows local for that call.
-- **MegaMoE** exchanges only during decode CUDA graph replay. All ranks must replay the same graph together.
-- On either backend, a missed exchange times out and keeps rows local. Eight consecutive misses disable exchange.
-- Tile mode rejects `enabled_stages` at setup and in `RoutingRequest.policies`. Other stages, eager MegaMoE, missing P2P and combinations with LPLB, UltraEP or METRO use local row-level routing. `WATERFILL_CANDIDATES` still applies to that fallback. The tile plan ignores it and `WATERFILL_LOAD_VIEW`.
+Supported on single-node SGLang deployments with NVLink P2P,
+DeepEP or MegaMoE (decode CUDA graphs), and up to 32 EP ranks.
+Requires SM80+ and no overlapping microbatches. Unsupported routing
+combinations fall back to local row-level Waterfill.
 
 ### vLLM
 
