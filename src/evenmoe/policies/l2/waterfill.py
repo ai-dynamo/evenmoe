@@ -23,11 +23,8 @@ independent options shape it, set with ``WATERFILL_LOAD_VIEW`` /
 cancels in the kernel's weights, so they are W times the ``local`` + ``all``
 weights; only the candidate set differs. Every path is sync-free.
 
-Tile mode uses the GEMM block height (``tile_rows`` > 1) to place shared rows
-in decode. All DeepEP ranks join the exchange, but only decode ranks count
-experts. MegaMoE exchanges only in decode graphs replayed by every rank.
-Other calls use local row-level Waterfill. The tile plan returns ranks in
-the physical ID dtype, and the row-level paths return int64.
+Tile mode (``tile_rows`` > 1) assigns shared rows by GEMM tile during
+decode. Other stages use local row-level Waterfill.
 """
 
 from __future__ import annotations
