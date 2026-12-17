@@ -142,6 +142,8 @@ class MoELoadBalancer:
             source_rank=source_rank,
             experts_per_rank=experts_per_rank,
             options=options,
+            a2a_backend=a2a_backend,
+            collectives=collectives,
         )
         routers: dict[str, TokenRouter] = {}
         for step in pipeline.steps:
@@ -513,16 +515,20 @@ class MoELoadBalancer:
         policy_values = request.policies or self._routing_pipeline.post_topk_policies
         for policy_value in policy_values:
             policy_config = RoutingPolicyConfig.from_value(policy_value)
+            router = self._routing_policies.get(policy_config.name)
+            # Check the built router before filtering. An override can omit its options.
+            if policy_config.enabled_stages is not None and getattr(router, "requires_all_stages", False):
+                raise ValueError(
+                    f"{policy_config.name} requires all stages and cannot use enabled_stages."
+                )
             if not policy_config.should_run_for_stage(request.stage):
                 skipped.append(policy_config.name)
                 continue
-            try:
-                router = self._routing_policies[policy_config.name]
-            except KeyError as exc:
+            if router is None:
                 raise ValueError(
                     f"Unknown routing policy {policy_config.name!r}; registered "
                     f"policies are {sorted(self._routing_policies)}."
-                ) from exc
+                )
 
             if router.phase is RoutingPhase.PHYSICAL_ROUTING:
                 if ran_physical_policy or ran_shared_policy:
@@ -553,21 +559,18 @@ class MoELoadBalancer:
                 if current_physical is None:
                     current_physical = _default_physical_routing(request)
 
-                # The shared-expert policy levels this rank's own contribution,
-                # so it reads this rank's realised routed load.
-                routed_rank_load = self._rank_load_counter(
-                    current_physical,
-                    request.placement,
-                    policy_config,
-                )
-
                 spec = self._policy_spec(policy_config)
-                if spec is not None and spec.rank_load == "global":
+                # Routers registered without a spec keep the default local view.
+                view = spec.rank_load if spec is not None else "local"
+                routed_rank_load = active_rank_token_count = None
+                if view is not None:
+                    routed_rank_load = self._rank_load_counter(
+                        current_physical, request.placement, policy_config
+                    )
+                if view == "global":
                     routed_rank_load, active_rank_token_count = self._global_rank_load(
                         routed_rank_load, request
                     )
-                else:
-                    active_rank_token_count = None
 
                 policy_request = replace(
                     request,
