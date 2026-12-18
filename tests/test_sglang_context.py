@@ -301,7 +301,7 @@ def test_coupled_placement_uses_rank_and_preserves_quota(engine):
     ctx.parallel.moe_ep_rank = 1
     request = to_placement_request(torch.ones((2, 1, 2)), context=ctx)
     assert request.policy.name == "ultraep"
-    assert request.policy.metadata == {"rank": 1, "num_nvl_ranks": 1}
+    assert request.policy.metadata == {"rank": 1}
     candidates = torch.tensor([[[0, 2], [1, 3]]], dtype=torch.int32)
     replica_counts = torch.tensor([[2, 2]], dtype=torch.int32)
     quota = torch.tensor([[[1, 2], [2, 3]]], dtype=torch.int32)
@@ -324,13 +324,65 @@ def test_coupled_placement_uses_rank_and_preserves_quota(engine):
     assert snapshot.metadata["rank_quota_prefix"].data_ptr() == quota.data_ptr()
 
 
-def test_coupled_placement_rejects_uneven_node_distribution(engine):
+def test_coupled_placement_does_not_take_the_nvlink_domain_from_nnodes(engine):
+    # On GB200/GB300 NVL72 a host is a 4-GPU tray, but every tray in the rack
+    # shares one NVLink domain, so the host count must not split the EP group.
     _, ctx = engine
     ctx.config_bag("exec").moe.moe_load_balancer_algorithm = "ultraep"
-    ctx.parallel.ep_size = 4
+    ctx.resources.mlb_model_info["num_logical_experts"] = 14
+    ctx.parallel.ep_size = 16
+    ctx.parallel.nnodes = 4
+    request = to_placement_request(torch.ones((16, 1, 14)), context=ctx)
+    assert request.topology.num_nodes == 4
+    assert request.policy.metadata == {"rank": 0}
+
+    # An EP group that does not divide evenly across hosts is still valid.
     ctx.parallel.nnodes = 3
-    with pytest.raises(ValueError, match="evenly distributed"):
-        to_placement_request(torch.ones((4, 1, 2)), context=ctx)
+    request = to_placement_request(torch.ones((16, 1, 14)), context=ctx)
+    assert request.policy.metadata == {"rank": 0}
+
+
+def test_coupled_placement_takes_the_nvlink_domain_from_num_nvl_ranks(engine):
+    _, ctx = engine
+    ctx.config_bag("exec").moe.moe_load_balancer_algorithm = "ultraep"
+    ctx.resources.mlb_model_info["num_logical_experts"] = 14
+    ctx.parallel.ep_size = 16
+    ctx.parallel.nnodes = 2
+    ctx.parallel.moe_ep_rank = 5
+    request = to_placement_request(torch.ones((16, 1, 14)), context=ctx, num_nvl_ranks=8)
+    assert request.policy.metadata == {"rank": 5, "num_nvl_ranks": 8}
+
+    # Without a context the group size comes from the explicit layout.
+    request = to_placement_request(
+        torch.ones((16, 1, 14)),
+        num_physical_experts=32,
+        num_local_physical_experts=2,
+        num_nodes=1,
+        algorithm="ultraep",
+        num_nvl_ranks=4,
+    )
+    assert request.policy.metadata == {"num_nvl_ranks": 4}
+
+
+@pytest.mark.parametrize("num_nvl_ranks", [0, -8, 3, 32])
+def test_coupled_placement_rejects_a_domain_that_does_not_divide_the_group(
+    engine, num_nvl_ranks
+):
+    _, ctx = engine
+    ctx.config_bag("exec").moe.moe_load_balancer_algorithm = "ultraep"
+    ctx.resources.mlb_model_info["num_logical_experts"] = 14
+    ctx.parallel.ep_size = 16
+    with pytest.raises(ValueError, match="num_nvl_ranks"):
+        to_placement_request(
+            torch.ones((16, 1, 14)), context=ctx, num_nvl_ranks=num_nvl_ranks
+        )
+
+
+def test_num_nvl_ranks_is_ignored_by_other_policies(engine):
+    _, ctx = engine
+    request = to_placement_request(torch.ones((1, 2)), context=ctx, num_nvl_ranks=3)
+    assert request.policy.name == "deepseek"
+    assert request.policy.metadata == {}
 
 
 def test_initial_placement_comes_from_the_coupled_policy(engine):
