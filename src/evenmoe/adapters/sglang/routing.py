@@ -101,15 +101,18 @@ def to_deployment_config(
     preconditions while SGLang reads its configuration.
     """
 
+    moe = context.config_bag("exec").moe
+    backend = getattr(moe, "moe_a2a_backend", None)
     model_info = context.resources.mlb_model_info
     return ExpertDeploymentConfig(
-        num_redundant_experts=context.config_bag("exec").moe.ep_num_redundant_experts,
+        num_redundant_experts=moe.ep_num_redundant_experts,
         routes_shared_expert=routes_shared_expert,
         carries_placement_metadata=True,
         ep_size=context.parallel.ep_size,
         num_logical_experts=(
             None if model_info is None else int(model_info["num_logical_experts"])
         ),
+        a2a_backend=a2a_backend_from_sglang(backend) or backend,
     )
 
 

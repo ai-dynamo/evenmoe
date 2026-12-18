@@ -161,10 +161,6 @@ def route_dynamic_random_replicas(
     tokens while holding different experts, so each peer draws its own numbers
     and a token can be sent to two different replicas of its expert. That is
     why `dynamic` uses a hash of the token index instead.
-
-    This exists so the two runtimes can be compared on the same policy, not so
-    it can be deployed under TP. `is_tp_safe` says so, and the orchestrator is
-    expected to surface that rather than let it be selected silently.
     """
     if not isinstance(logical_topk_ids, Tensor):
         raise TypeError("Replica routing requires torch.Tensor logical_topk_ids.")
@@ -253,7 +249,6 @@ class DynamicRandomL2Router(TokenRouter):
     """
 
     phase = RoutingPhase.PHYSICAL_ROUTING
-    is_tp_safe = False
 
     def route_tokens(
         self,
@@ -280,6 +275,8 @@ ROUTING_POLICIES = (
         StaticL2Router.phase,
         requires_rank_dispatch_map=True,
         dispatch_fixed_by_placement=True,
+        # The framework's rank dispatch map prefers each rank's own copy.
+        rank_invariant=False,
         build_router=lambda context: StaticL2Router(),
     ),
     RoutingPolicySpec(
@@ -290,6 +287,7 @@ ROUTING_POLICIES = (
     RoutingPolicySpec(
         "dynamic_random",
         DynamicRandomL2Router.phase,
+        rank_invariant=False,
         build_router=lambda context: DynamicRandomL2Router(),
     ),
 )

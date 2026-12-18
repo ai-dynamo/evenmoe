@@ -7,6 +7,8 @@ import pytest
 import torch
 
 from evenmoe import (
+    A2A_DEEPEP,
+    A2A_NONE,
     ExpertDeploymentConfig,
     MoELoadBalancer,
     PlacementSnapshot,
@@ -252,6 +254,66 @@ def test_ultraep_is_applicable_once_the_framework_carries_the_metadata():
         )
         is None
     )
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("algorithm", ["static", "dynamic_random", "fake+static"])
+def test_per_rank_replica_picks_are_rejected_without_a2a_dispatch(algorithm):
+    reason = RoutingPipeline.from_value(algorithm).is_applicable(
+        ExpertDeploymentConfig(num_redundant_experts=8, ep_size=8, a2a_backend=A2A_NONE)
+    )
+    assert reason is not None
+    assert "without A2A dispatch" in reason
+
+
+@pytest.mark.unit
+def test_dynamic_is_rank_invariant_without_a2a_dispatch():
+    assert (
+        RoutingPipeline.from_value("dynamic").is_applicable(
+            ExpertDeploymentConfig(num_redundant_experts=8, ep_size=8, a2a_backend=A2A_NONE)
+        )
+        is None
+    )
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("algorithm", ["static", "dynamic_random", "dynamic"])
+def test_per_rank_replica_picks_are_allowed_without_redundant_experts(algorithm):
+    assert (
+        RoutingPipeline.from_value(algorithm).is_applicable(
+            ExpertDeploymentConfig(num_redundant_experts=0, ep_size=8, a2a_backend=A2A_NONE)
+        )
+        is None
+    )
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize(
+    "deployment",
+    [
+        {"ep_size": 8, "a2a_backend": A2A_DEEPEP},
+        {"ep_size": 8, "a2a_backend": "deepep_v2"},
+        {"ep_size": 8, "a2a_backend": None},
+        {"ep_size": 1, "a2a_backend": A2A_NONE},
+        {"ep_size": None, "a2a_backend": A2A_NONE},
+    ],
+)
+@pytest.mark.parametrize("algorithm", ["static", "dynamic_random"])
+def test_per_rank_replica_picks_stay_applicable_with_dispatch_or_unknown(algorithm, deployment):
+    assert (
+        RoutingPipeline.from_value(algorithm).is_applicable(
+            ExpertDeploymentConfig(num_redundant_experts=8, **deployment)
+        )
+        is None
+    )
+
+
+@pytest.mark.unit
+def test_replica_policy_rank_invariance():
+    registry = builtin_registry()
+    assert registry.lookup("dynamic").rank_invariant
+    assert not registry.lookup("dynamic_random").rank_invariant
+    assert not registry.lookup("static").rank_invariant
 
 
 @pytest.mark.unit

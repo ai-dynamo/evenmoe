@@ -23,6 +23,7 @@ _DATA_VIEWS = (None, "local", "global")
 A2A_DEEPEP = "deepep"
 A2A_MEGAMOE = "megamoe"
 A2A_FLASHINFER_MEGAMOE = "flashinfer_megamoe"
+A2A_NONE = "none"
 """EvenMoE's names for A2A dispatch backends, as ``supported_a2a_backends`` uses
 them. They are not framework flag values: each framework adapter translates its
 own backend names (``a2a_backend_from_sglang``, ``a2a_backend_from_vllm``)."""
@@ -53,6 +54,8 @@ class ExpertDeploymentConfig:
     num_logical_experts: int | None = None
     """Routed logical experts per layer, when the framework knows it. Checks
     that need it are skipped while it is None."""
+    a2a_backend: str | None = None
+    """Use ``A2A_NONE`` for no dispatch and ``None`` for an unknown backend."""
 
 
 @dataclass(frozen=True)
@@ -153,6 +156,10 @@ class RoutingPolicySpec:
     unset skips it. So is ``max_ep_size``, the largest EP group the policy
     supports.
 
+    ``rank_invariant`` means all EP ranks choose the same replica for a token.
+    Without A2A dispatch, different choices can drop or double an expert's
+    contribution when ranks sum their outputs.
+
     ``fallback`` is the declaration to run instead when this one cannot: an
     ``incompatible_with`` policy is selected, or (for ``rank_load="global"``)
     :meth:`MoELoadBalancer.from_algorithm` finds no safe collective. Without
@@ -176,6 +183,7 @@ class RoutingPolicySpec:
     configure: Callable[[RoutingPolicyConfig], RoutingPolicySpec] | None = None
     build_router: Callable[[RouterBuildContext], TokenRouter] | None = None
     requires_rank_local_redundancy: bool = False
+    rank_invariant: bool = True
     fallback: RoutingPolicySpec | None = None
     max_ep_size: int | None = None
 
@@ -226,6 +234,18 @@ class RoutingPolicySpec:
             reason := _rank_local_redundancy_reason(self.name, deployment)
         ):
             return reason
+        if (
+            not self.rank_invariant
+            and deployment.a2a_backend == A2A_NONE
+            and deployment.num_redundant_experts > 0
+            and deployment.ep_size is not None
+            and deployment.ep_size > 1
+        ):
+            return (
+                f"{self.name} picks replicas per rank, so it cannot run without A2A "
+                f"dispatch, where every EP rank computes the same tokens "
+                f"(ep_size={deployment.ep_size})"
+            )
         return None
 
 

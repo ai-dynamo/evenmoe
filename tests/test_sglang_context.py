@@ -7,7 +7,14 @@ from unittest.mock import Mock
 import pytest
 import torch
 
-from evenmoe import MoELoadBalancer, PlacementPlan, RoutingDecision, RoutingPipeline
+from evenmoe import (
+    A2A_DEEPEP,
+    A2A_NONE,
+    MoELoadBalancer,
+    PlacementPlan,
+    RoutingDecision,
+    RoutingPipeline,
+)
 from evenmoe.adapters.sglang import (
     placement,
     plan_initial_placement,
@@ -536,6 +543,26 @@ def test_deployment_config_lets_ultraep_report_its_layout_at_startup(engine):
         to_deployment_config(ctx, routes_shared_expert=False)
     )
     assert reason is not None and "split evenly" in reason
+
+
+@pytest.mark.parametrize(
+    "backend, expected",
+    [(None, None), ("none", A2A_NONE), ("deepep", A2A_DEEPEP), ("mooncake", "mooncake")],
+)
+def test_deployment_config_carries_the_a2a_backend(engine, backend, expected):
+    _, ctx = engine
+    ctx.config_bag("exec").moe.moe_a2a_backend = backend
+    assert to_deployment_config(ctx, routes_shared_expert=False).a2a_backend == expected
+
+
+def test_deployment_config_rejects_per_rank_replica_picks_under_a2a_none(engine):
+    _, ctx = engine
+    ctx.config_bag("exec").moe.moe_a2a_backend = "none"
+    deployment = to_deployment_config(ctx, routes_shared_expert=False)
+    for algorithm in ("static", "dynamic_random"):
+        reason = RoutingPipeline.from_value(algorithm).is_applicable(deployment)
+        assert reason is not None and "without A2A dispatch" in reason
+    assert RoutingPipeline.from_value("dynamic").is_applicable(deployment) is None
 
 
 def test_deployment_config_before_model_info_skips_only_the_expert_count(engine):
