@@ -26,12 +26,7 @@ A2A_FLASHINFER_MEGAMOE = "flashinfer_megamoe"
 A2A_NONE = "none"
 """EvenMoE's names for A2A dispatch backends, as ``supported_a2a_backends`` uses
 them. They are not framework flag values: each framework adapter translates its
-own backend names (``a2a_backend_from_sglang``, ``a2a_backend_from_vllm``).
-
-``A2A_NONE`` is the deployment without token dispatch: every EP rank runs the
-MoE over the same tokens and the partial outputs are summed, so every rank has
-to pick the same replica for a token (see ``RoutingPolicySpec.rank_invariant``).
-No policy lists it in ``supported_a2a_backends``."""
+own backend names (``a2a_backend_from_sglang``, ``a2a_backend_from_vllm``)."""
 _GRAPH_STABILITIES = ("stable", "realloc_on_placement_change")
 
 
@@ -60,9 +55,7 @@ class ExpertDeploymentConfig:
     """Routed logical experts per layer, when the framework knows it. Checks
     that need it are skipped while it is None."""
     a2a_backend: str | None = None
-    """A2A dispatch backend by EvenMoE name (``A2A_DEEPEP``, ``A2A_NONE``, ...),
-    or the raw framework name when none maps. None means unknown, and checks
-    that need it are skipped."""
+    """Use ``A2A_NONE`` for no dispatch and ``None`` for an unknown backend."""
 
 
 @dataclass(frozen=True)
@@ -158,14 +151,9 @@ class RoutingPolicySpec:
     :attr:`ExpertDeploymentConfig.ep_size`, so a framework that leaves that
     unset skips it.
 
-    ``rank_invariant`` says every EP rank picks the same physical replica for a
-    given token. A policy whose pick depends on the rank (its own RNG, or a
-    per-rank dispatch map) is not, and it cannot run where every rank computes
-    the MoE over the same tokens (:data:`A2A_NONE` with more than one EP rank):
-    a replica would be computed on zero or two ranks and the token's
-    contribution from that expert dropped or doubled by the sum. Without
-    redundant experts every expert has one physical copy, so all ranks pick it
-    and the check does not apply.
+    ``rank_invariant`` means all EP ranks choose the same replica for a token.
+    Without A2A dispatch, different choices can drop or double an expert's
+    contribution when ranks sum their outputs.
 
     ``fallback`` is the declaration to run instead when this one cannot: an
     ``incompatible_with`` policy is selected, or (for ``rank_load="global"``)

@@ -161,11 +161,6 @@ def route_dynamic_random_replicas(
     tokens while holding different experts, so each peer draws its own numbers
     and a token can be sent to two different replicas of its expert. That is
     why `dynamic` uses a hash of the token index instead.
-
-    This exists so the two runtimes can be compared on the same policy, not so
-    it can be deployed under TP. Its spec declares `rank_invariant=False`, so
-    `RoutingPipeline.is_applicable` rejects it on a deployment without A2A
-    dispatch rather than let it be selected silently.
     """
     if not isinstance(logical_topk_ids, Tensor):
         raise TypeError("Replica routing requires torch.Tensor logical_topk_ids.")
@@ -292,7 +287,6 @@ ROUTING_POLICIES = (
     RoutingPolicySpec(
         "dynamic_random",
         DynamicRandomL2Router.phase,
-        # Each rank draws from its own RNG.
         rank_invariant=False,
         build_router=lambda context: DynamicRandomL2Router(),
     ),

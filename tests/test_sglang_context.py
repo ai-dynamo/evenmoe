@@ -556,7 +556,6 @@ def test_deployment_config_carries_the_a2a_backend(engine, backend, expected):
 
 
 def test_deployment_config_rejects_per_rank_replica_picks_under_a2a_none(engine):
-    """``--moe-a2a-backend none`` runs every EP rank over the same tokens."""
     _, ctx = engine
     ctx.config_bag("exec").moe.moe_a2a_backend = "none"
     deployment = to_deployment_config(ctx, routes_shared_expert=False)
