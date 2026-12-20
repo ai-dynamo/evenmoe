@@ -20,6 +20,7 @@ def builtin_registry() -> PolicyRegistry:
         SUPPORTED_PLACEMENT_POLICIES,
         EPLBPlacementPlanner,
     )
+    from evenmoe.policies.l1.static_cov import StaticCovPlacementPlanner
     from evenmoe.policies.l1.ultraep import UltraEPPlacementPolicy
     from evenmoe.policies.l2.lplb import ROUTING_POLICY as lplb
     from evenmoe.policies.l2.metro import ROUTING_POLICY as metro
@@ -35,6 +36,7 @@ def builtin_registry() -> PolicyRegistry:
         input_transforms={spec.name: spec for spec in replica_transforms},
         placement_planners={
             **{name: partial(EPLBPlacementPlanner, name) for name in SUPPORTED_PLACEMENT_POLICIES},
+            StaticCovPlacementPlanner.name: StaticCovPlacementPlanner,
             UltraEPPlacementPolicy.name: UltraEPPlacementPolicy,
         },
         # SGLang spells its own LPLB dispatch algorithm ``lp``; accept the same
