@@ -547,17 +547,21 @@ def test_waterfill_supports_deepep_and_megamoe(algorithm):
 
 @pytest.mark.unit
 @pytest.mark.parametrize("algorithm", ["ultraep", "ultraep+waterfill"])
-def test_ultraep_supports_deepep_and_flashinfer_megamoe(algorithm):
+def test_ultraep_supports_deepep_and_both_megamoe_backends(algorithm):
     assert RoutingPipeline.from_value(algorithm).capabilities.supported_a2a_backends == (
         "deepep",
         "flashinfer_megamoe",
+        "megamoe",
     )
 
 
 @pytest.mark.unit
 @pytest.mark.parametrize("algorithm", ["metro", "metro+waterfill"])
-def test_deepep_only_policy_keeps_its_restriction(algorithm):
-    assert RoutingPipeline.from_value(algorithm).capabilities.supported_a2a_backends == ("deepep",)
+def test_metro_supports_deepep_and_native_megamoe(algorithm):
+    assert RoutingPipeline.from_value(algorithm).capabilities.supported_a2a_backends == (
+        "deepep",
+        "megamoe",
+    )
 
 
 @pytest.mark.unit
