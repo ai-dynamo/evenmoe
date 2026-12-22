@@ -21,7 +21,7 @@ from evenmoe import (
     RoutingRequest,
     RoutingStage,
 )
-from evenmoe.core.policy import A2A_DEEPEP, A2A_MEGAMOE
+from evenmoe.core.policy import A2A_DEEPEP, A2A_FLASHINFER_MEGAMOE, A2A_MEGAMOE
 from evenmoe.kernels.ops.counting import count_routed_per_rank
 
 
@@ -282,6 +282,71 @@ def test_configured_routing_pipeline_is_the_default_and_request_can_override_it(
     mlb.route_tokens(RoutingRequest(**common, policies=("dynamic",)))
 
     assert calls == [("physical", "static"), ("physical", "dynamic")]
+
+
+@pytest.mark.unit
+def test_placement_override_must_be_the_policy_the_pipeline_requires():
+    """The constructor's L1/L2 check also holds for a per-call L1 policy."""
+
+    ultraep = _PlacementPlanner()
+    deepseek = _PlacementPlanner()
+    collectives = _TwoRankCollectives()
+    mlb = MoELoadBalancer(
+        placement_planners={"ultraep": ultraep, "deepseek": deepseek},
+        routing_pipeline="ultraep",
+        collectives=collectives,
+    )
+
+    mlb.plan_placement(_placement_request())
+    mlb.plan_placement(_placement_request("ultraep"))
+    assert [ultraep.seen_policy.name] == ["ultraep"]
+
+    message = "requires placement policy 'ultraep', not 'deepseek'"
+    with pytest.raises(ValueError, match=message):
+        mlb.plan_placement(_placement_request("deepseek"))
+    with pytest.raises(ValueError, match=message):
+        mlb.plan_layer_placement(_layer_request("deepseek"), torch.ones(2))
+    with pytest.raises(ValueError, match=message):
+        mlb.plan_initial_placement(
+            _placement_request().topology,
+            num_logical_experts=2,
+            num_layers=1,
+            placement_policy="deepseek",
+        )
+    # Rejected before the EP collective, so no rank is left waiting in it.
+    assert collectives.payloads == []
+    assert deepseek.seen_policy is None
+
+
+@pytest.mark.unit
+def test_routing_override_must_match_the_configured_placement_policy():
+    calls = []
+    common = {
+        "layer_id": 0,
+        "logical_topk_ids": torch.tensor([[0, 1], [1, 0]]),
+        "topk_weights": torch.ones((2, 2)),
+        "placement": _placement(),
+    }
+
+    def build(placement_policy):
+        return MoELoadBalancer(
+            placement_planners={},
+            routing_policies={"ultraep": _PhysicalRouter(calls)},
+            placement_policy=placement_policy,
+        )
+
+    with pytest.raises(
+        ValueError,
+        match="'ultraep' requires placement policy 'ultraep', not the configured 'deepseek'",
+    ):
+        build("deepseek").route_tokens(RoutingRequest(**common, policies=("ultraep",)))
+    assert calls == []
+
+    # The configured L1 policy matches, or the framework runs none through
+    # EvenMoE, as the constructor allows.
+    build("ultraep").route_tokens(RoutingRequest(**common, policies=("ultraep",)))
+    build(None).route_tokens(RoutingRequest(**common, policies=("ultraep",)))
+    assert calls == [("physical", "ultraep"), ("physical", "ultraep")]
 
 
 @pytest.mark.unit
@@ -871,12 +936,15 @@ def _waterfill_step(mlb):
 
 
 @pytest.mark.unit
-def test_from_algorithm_keeps_global_waterfill_with_collectives_on_deepep(monkeypatch, caplog):
+@pytest.mark.parametrize("a2a_backend", [A2A_DEEPEP, A2A_FLASHINFER_MEGAMOE])
+def test_from_algorithm_keeps_global_waterfill_with_collectives_on_deepep(
+    monkeypatch, caplog, a2a_backend
+):
     monkeypatch.delenv("WATERFILL_LOAD_VIEW")
     with caplog.at_level("WARNING"):
         mlb = MoELoadBalancer.from_algorithm(
             "waterfill", ep_size=2, source_rank=0, experts_per_rank=2,
-            collectives=_RecordingCollectives(torch.zeros(4)), a2a_backend=A2A_DEEPEP,
+            collectives=_RecordingCollectives(torch.zeros(4)), a2a_backend=a2a_backend,
         )
 
     assert _waterfill_step(mlb).rank_load == "global"

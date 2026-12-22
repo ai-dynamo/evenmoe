@@ -34,6 +34,9 @@ class RoutingCollectives(Protocol):
     :meth:`MoELoadBalancer.aggregate_logical_count` then gathers per-source-rank
     counts directly instead of all-reducing a zero-padded payload ``world_size``
     times as large.
+
+    A transport may also expose ``device_group``, the EP ``torch.distributed``
+    process group, for routers that set up their own exchanges.
     """
 
     @property
@@ -68,7 +71,10 @@ class GlobalLogicalCountConsumer(Protocol):
 
 @runtime_checkable
 class TokenRouter(Protocol):
-    """One framework-neutral policy in the ordered L2 pipeline."""
+    """One framework-neutral policy in the ordered L2 pipeline.
+
+    Set ``requires_all_stages = True`` to disallow stage filtering.
+    """
 
     phase: RoutingPhase
 

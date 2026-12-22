@@ -15,13 +15,15 @@ from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field, replace
 
 from evenmoe.core.l1 import PlacementPlanner
-from evenmoe.core.l2 import TokenRouter
+from evenmoe.core.l2 import RoutingCollectives, TokenRouter
 from evenmoe.core.types import RoutingPhase, RoutingPolicyConfig, TensorLike
 
 _DATA_VIEWS = (None, "local", "global")
 
 A2A_DEEPEP = "deepep"
 A2A_MEGAMOE = "megamoe"
+A2A_FLASHINFER_MEGAMOE = "flashinfer_megamoe"
+A2A_NONE = "none"
 """EvenMoE's names for A2A dispatch backends, as ``supported_a2a_backends`` uses
 them. They are not framework flag values: each framework adapter translates its
 own backend names (``a2a_backend_from_sglang``, ``a2a_backend_from_vllm``)."""
@@ -52,6 +54,8 @@ class ExpertDeploymentConfig:
     num_logical_experts: int | None = None
     """Routed logical experts per layer, when the framework knows it. Checks
     that need it are skipped while it is None."""
+    a2a_backend: str | None = None
+    """Use ``A2A_NONE`` for no dispatch and ``None`` for an unknown backend."""
 
 
 @dataclass(frozen=True)
@@ -122,6 +126,10 @@ class RouterBuildContext:
     source_rank: int
     experts_per_rank: int
     options: Mapping[str, object] = field(default_factory=dict)
+    a2a_backend: str | None = None
+    """The dispatch backend the routers run with (``A2A_DEEPEP``, ...), if known."""
+    collectives: RoutingCollectives | None = None
+    """Framework transport for routers that exchange counts themselves."""
 
 
 @dataclass(frozen=True)
@@ -145,7 +153,12 @@ class RoutingPolicySpec:
     EP group, the logical experts and the redundant experts must all split
     evenly across ranks. It is checked against
     :attr:`ExpertDeploymentConfig.ep_size`, so a framework that leaves that
-    unset skips it.
+    unset skips it. So is ``max_ep_size``, the largest EP group the policy
+    supports.
+
+    ``rank_invariant`` means all EP ranks choose the same replica for a token.
+    Without A2A dispatch, different choices can drop or double an expert's
+    contribution when ranks sum their outputs.
 
     ``fallback`` is the declaration to run instead when this one cannot: an
     ``incompatible_with`` policy is selected, or (for ``rank_load="global"``)
@@ -170,7 +183,9 @@ class RoutingPolicySpec:
     configure: Callable[[RoutingPolicyConfig], RoutingPolicySpec] | None = None
     build_router: Callable[[RouterBuildContext], TokenRouter] | None = None
     requires_rank_local_redundancy: bool = False
+    rank_invariant: bool = True
     fallback: RoutingPolicySpec | None = None
+    max_ep_size: int | None = None
 
     def __post_init__(self) -> None:
         object.__setattr__(self, "incompatible_with", frozenset(self.incompatible_with))
@@ -203,6 +218,12 @@ class RoutingPolicySpec:
     def is_applicable(self, deployment: ExpertDeploymentConfig) -> str | None:
         """Why this policy cannot act on a deployment, or None if it can."""
 
+        if (
+            self.max_ep_size is not None
+            and deployment.ep_size is not None
+            and deployment.ep_size > self.max_ep_size
+        ):
+            return f"{self.name} supports at most {self.max_ep_size} EP ranks, got {deployment.ep_size}"
         if self.requires_redundancy and deployment.num_redundant_experts == 0:
             return f"{self.name} requires redundant experts, but this deployment has none"
         if self.requires_placement_metadata and not deployment.carries_placement_metadata:
@@ -213,6 +234,18 @@ class RoutingPolicySpec:
             reason := _rank_local_redundancy_reason(self.name, deployment)
         ):
             return reason
+        if (
+            not self.rank_invariant
+            and deployment.a2a_backend == A2A_NONE
+            and deployment.num_redundant_experts > 0
+            and deployment.ep_size is not None
+            and deployment.ep_size > 1
+        ):
+            return (
+                f"{self.name} picks replicas per rank, so it cannot run without A2A "
+                f"dispatch, where every EP rank computes the same tokens "
+                f"(ep_size={deployment.ep_size})"
+            )
         return None
 
 

@@ -8,6 +8,7 @@ import torch
 
 from evenmoe import (
     A2A_DEEPEP,
+    A2A_FLASHINFER_MEGAMOE,
     A2A_MEGAMOE,
     PlacementPlan,
     RoutingCapabilities,
@@ -156,6 +157,7 @@ def test_post_adapter_does_not_append_when_waterfill_did_not_run():
 def test_sglang_a2a_backend_names():
     assert a2a_backend_from_sglang("deepep") == A2A_DEEPEP
     assert a2a_backend_from_sglang("megamoe") == A2A_MEGAMOE
+    assert a2a_backend_from_sglang("flashinfer_megamoe") == A2A_FLASHINFER_MEGAMOE
     assert a2a_backend_from_sglang("ascend_ops") is None
     assert a2a_backend_from_sglang(None) is None
 
@@ -167,12 +169,15 @@ def test_sglang_a2a_backend_names():
         ("waterfill", "megamoe", "megamoe"),
         ("waterfill", "deepep", "deepep"),
         ("waterfill", "flashinfer", "deepep"),
+        ("waterfill", "flashinfer_megamoe", "flashinfer_megamoe"),
         ("metro", "megamoe", "megamoe"),
         ("metro+waterfill", "megamoe", "megamoe"),
         ("metro", "none", "deepep"),
+        ("metro", "flashinfer_megamoe", "deepep"),
         ("ultraep", "megamoe", "megamoe"),
         ("ultraep+waterfill", "megamoe", "megamoe"),
         ("ultraep", "none", "deepep"),
+        ("ultraep", "flashinfer_megamoe", "flashinfer_megamoe"),
         ("lplb", "flashinfer", "flashinfer"),
         ("lplb", "none", "none"),
     ],

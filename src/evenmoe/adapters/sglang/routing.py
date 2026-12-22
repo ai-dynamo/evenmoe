@@ -10,6 +10,7 @@ from typing import TYPE_CHECKING
 from evenmoe.adapters.sglang import placement as placement_adapter
 from evenmoe.core.policy import (
     A2A_DEEPEP,
+    A2A_FLASHINFER_MEGAMOE,
     A2A_MEGAMOE,
     ExpertDeploymentConfig,
     RoutingCapabilities,
@@ -29,7 +30,11 @@ if TYPE_CHECKING:
 
 
 # SGLang --moe-a2a-backend -> EvenMoE backend name.
-_SGLANG_A2A_BACKENDS = {"deepep": A2A_DEEPEP, "megamoe": A2A_MEGAMOE}
+_SGLANG_A2A_BACKENDS = {
+    "deepep": A2A_DEEPEP,
+    "megamoe": A2A_MEGAMOE,
+    "flashinfer_megamoe": A2A_FLASHINFER_MEGAMOE,
+}
 
 
 def a2a_backend_from_sglang(name: str | None) -> str | None:
@@ -70,6 +75,10 @@ class _SGLangCollectives:
     def world_size(self) -> int:
         return self.context.parallel.moe_ep_group.world_size
 
+    @property
+    def device_group(self):
+        return self.context.parallel.moe_ep_group.device_group
+
     def all_reduce_sum(self, payload):
         return self.context.parallel.moe_ep_group.all_reduce(payload)
 
@@ -92,15 +101,18 @@ def to_deployment_config(
     preconditions while SGLang reads its configuration.
     """
 
+    moe = context.config_bag("exec").moe
+    backend = getattr(moe, "moe_a2a_backend", None)
     model_info = context.resources.mlb_model_info
     return ExpertDeploymentConfig(
-        num_redundant_experts=context.config_bag("exec").moe.ep_num_redundant_experts,
+        num_redundant_experts=moe.ep_num_redundant_experts,
         routes_shared_expert=routes_shared_expert,
         carries_placement_metadata=True,
         ep_size=context.parallel.ep_size,
         num_logical_experts=(
             None if model_info is None else int(model_info["num_logical_experts"])
         ),
+        a2a_backend=a2a_backend_from_sglang(backend) or backend,
     )
 
 

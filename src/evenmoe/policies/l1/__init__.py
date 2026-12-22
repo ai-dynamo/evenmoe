@@ -3,8 +3,8 @@
 
 """L1 placement policy implementations.
 
-Provides the DeepSeek EPLB family and UltraEP's placement solve. Future
-planners (CRAFT, MoETuner, replica-budget allocators) implement the same
+Provides DeepSeek EPLB, static covariance-aware placement and UltraEP.
+Future planners (CRAFT, MoETuner, replica-budget allocators) implement the same
 :class:`evenmoe.core.l1.PlacementPlanner` protocol.
 """
 
@@ -17,6 +17,7 @@ from evenmoe.policies.l1.eplb import (
     compute_algorithm,
     rebalance_experts,
 )
+from evenmoe.policies.l1.static_cov import StaticCovPlacementPlanner
 from evenmoe.policies.l1.ultraep import RefreshGate, UltraEPPlacementPolicy
 
 __all__ = [
@@ -24,6 +25,7 @@ __all__ = [
     "EPLBPlacementPlanner",
     "EplbAlgorithm",
     "RefreshGate",
+    "StaticCovPlacementPlanner",
     "UltraEPPlacementPolicy",
     "compute_algorithm",
     "rebalance_experts",

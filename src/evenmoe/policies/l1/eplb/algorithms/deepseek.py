@@ -25,7 +25,7 @@ def balanced_packing(
         pack_index: [X, n], the pack index of each item
         rank_in_pack: [X, n], the rank of the item in the pack
     """
-    num_layers, num_groups = weight.shape
+    _, num_groups = weight.shape
     assert num_groups % num_packs == 0
     groups_per_pack = num_groups // num_packs
 
@@ -36,25 +36,55 @@ def balanced_packing(
         rank_in_pack = torch.zeros_like(weight, dtype=torch.int64)
         return pack_index, rank_in_pack
 
-    indices_list = weight.float().sort(-1, descending=True).indices.tolist()
-    weight_list = weight.tolist()
-    pack_index_list = [[-1] * num_groups for _ in range(num_layers)]
-    rank_in_pack_list = [[-1] * num_groups for _ in range(num_layers)]
-    for i in range(num_layers):
-        pack_weights = [0] * num_packs
-        pack_items = [0] * num_packs
-        for group in indices_list[i]:
-            pack = min(
-                (j for j in range(num_packs) if pack_items[j] < groups_per_pack),
-                key=pack_weights.__getitem__,
-            )
-            assert pack_items[pack] < groups_per_pack
-            pack_index_list[i][group] = pack
-            rank_in_pack_list[i][group] = pack_items[pack]
-            pack_weights[pack] += weight_list[i][group]
-            pack_items[pack] += 1
-    pack_index = torch.tensor(pack_index_list, dtype=torch.int64, device="cpu")
-    rank_in_pack = torch.tensor(rank_in_pack_list, dtype=torch.int64, device="cpu")
+    order = weight.float().sort(-1, descending=True).indices.cpu()
+    return _greedy_packing(order, weight.detach().cpu().double(), num_packs, groups_per_pack)
+
+
+def _greedy_packing(
+    order: torch.Tensor, weight: torch.Tensor, num_packs: int, groups_per_pack: int
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Greedy packing for all layers at once.
+
+    Per layer, items are taken in ``order`` (heaviest first) and each goes to
+    the lightest pack that still has room, lowest pack index on ties
+    (``argmin`` returns the first minimum, as ``min()`` does over ascending
+    pack ids). Pack weights accumulate in float64 in the same order as the
+    per-layer Python loop this replaces, so the result is identical, integer
+    weights included. A pack that fills up has its weight set to infinity so
+    it is never picked again. Stepping all layers together keeps the Python
+    loop at ``num_groups`` iterations instead of
+    ``num_layers * num_groups * num_packs`` generator steps.
+
+    Parameters:
+        order: [X, n], item ids of each layer sorted by descending weight
+        weight: [X, n], float64 weight of each item, on the CPU
+
+    Returns:
+        pack_index: [X, n], the pack index of each item
+        rank_in_pack: [X, n], the rank of the item in the pack
+    """
+    num_layers, num_groups = order.shape
+    # Row k holds the k-th heaviest item of every layer.
+    sorted_weight = weight.gather(-1, order).t().contiguous()
+    pack_base = torch.arange(num_layers, dtype=torch.int64) * num_packs
+    pack_weights = torch.zeros(num_layers * num_packs, dtype=torch.float64)
+    pack_items = torch.zeros(num_layers * num_packs, dtype=torch.int64)
+    pack_weights_2d = pack_weights.view(num_layers, num_packs)
+    picked = torch.empty((num_groups, num_layers), dtype=torch.int64)
+    ranks = torch.empty((num_groups, num_layers), dtype=torch.int64)
+    for k in range(num_groups):
+        pack = pack_weights_2d.argmin(dim=-1).add_(pack_base)
+        rank = pack_items[pack]
+        filled = pack_weights[pack].add_(sorted_weight[k])
+        pack_weights[pack] = filled.masked_fill_(rank == groups_per_pack - 1, float("inf"))
+        pack_items[pack] = rank + 1
+        picked[k] = pack
+        ranks[k] = rank
+    picked = picked.t() - pack_base.unsqueeze(-1)
+    # Allocate the outputs row-major: ``picked`` is a transpose, and
+    # ``empty_like`` would copy its column-major strides.
+    pack_index = torch.empty(order.shape, dtype=torch.int64).scatter_(-1, order, picked)
+    rank_in_pack = torch.empty(order.shape, dtype=torch.int64).scatter_(-1, order, ranks.t())
     return pack_index, rank_in_pack
 
 

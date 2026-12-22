@@ -3,7 +3,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import replace
 
 from evenmoe.core.l1 import _L1_DATA_VIEWS, PlacementPlanner
@@ -90,9 +90,8 @@ class MoELoadBalancer:
                 f"Routing pipeline {self._routing_pipeline.name!r} requires placement "
                 f"policy {required_placement!r}, not {configured_placement.name!r}."
             )
-        # TODO: Apply the same compatibility check to request-time overrides:
-        # PlacementRequest.policy against the configured L2 pipeline, and
-        # RoutingRequest.policies against the configured L1 policy.
+        # Request-time overrides get the same check: see
+        # ``_check_placement_override`` and ``_check_routing_overrides``.
         self._configured_placement_policy = configured_placement
         self._collectives = collectives
 
@@ -143,6 +142,8 @@ class MoELoadBalancer:
             source_rank=source_rank,
             experts_per_rank=experts_per_rank,
             options=options,
+            a2a_backend=a2a_backend,
+            collectives=collectives,
         )
         routers: dict[str, TokenRouter] = {}
         for step in pipeline.steps:
@@ -197,15 +198,22 @@ class MoELoadBalancer:
         No placement version or snapshot cache is maintained by the
         orchestrator. Policies that derive execution state consume the
         framework's current snapshot at this explicit lifecycle event.
+
+        Every registered router is notified, not only the configured
+        pipeline's: a ``RoutingRequest.policies`` override can run any of
+        them, and a router that keeps per-layer placement state (LPLB, METRO)
+        would otherwise keep routing with the placement it first saw.
         """
 
-        policy_names = (
-            tuple(policy.name for policy in self._routing_pipeline.post_topk_policies)
-            if self._routing_pipeline.post_topk_policies
-            else tuple(self._routing_policies)
+        pipeline_names = tuple(
+            policy.name for policy in self._routing_pipeline.post_topk_policies
         )
-        for policy_name in policy_names:
+        prepared: set[int] = set()
+        for policy_name in dict.fromkeys((*pipeline_names, *self._routing_policies)):
             router = self._routing_policies[policy_name]
+            if id(router) in prepared:
+                continue
+            prepared.add(id(router))
             prepare = getattr(router, "prepare_layer", None)
             if prepare is not None:
                 prepare(placement)
@@ -308,6 +316,8 @@ class MoELoadBalancer:
         policy = PlacementPolicyConfig.from_value(request.policy)
         if policy.is_disabled:
             policy = self._configured_placement_policy
+        else:
+            self._check_placement_override(policy.name)
         if policy.is_disabled:
             raise ValueError(
                 "Placement policy is disabled. The framework must skip the "
@@ -338,6 +348,8 @@ class MoELoadBalancer:
             if self._configured_placement_policy.is_disabled:
                 return None
             placement_policy = self._configured_placement_policy.name
+        else:
+            self._check_placement_override(placement_policy)
         initial_plan = getattr(self._placement_planner(placement_policy), "initial_plan", None)
         if initial_plan is None:
             return None
@@ -421,6 +433,45 @@ class MoELoadBalancer:
             raise TypeError("Logical-count AllReduce must return a torch.Tensor.")
         return reduced.view(ep_size, *local_count.shape)
 
+    def _check_placement_override(self, name: str) -> None:
+        """Reject a per-call L1 policy the configured L2 pipeline cannot run on.
+
+        The constructor applies the same check to the configured L1 policy.
+        Without it here, a pipeline such as ``ultraep`` could be handed an EPLB
+        plan: the plan carries no ``rank_quota_prefix``, and the UltraEP router
+        then sends every token to the first replica of its expert without any
+        error.
+        """
+
+        required = self._routing_pipeline.placement_policy
+        if required is not None and name != required:
+            raise ValueError(
+                f"Routing pipeline {self._routing_pipeline.name!r} requires placement "
+                f"policy {required!r}, not {name!r}."
+            )
+
+    def _check_routing_overrides(
+        self, policies: Sequence[RoutingPolicyConfig | str]
+    ) -> None:
+        """Reject per-call L2 policies whose required L1 policy is not configured.
+
+        A configuration without an L1 policy is left alone, as the constructor
+        leaves it: the constructor fills it in from the pipeline instead.
+        """
+
+        configured = self._configured_placement_policy
+        if configured.is_disabled:
+            return
+        for value in policies:
+            config = RoutingPolicyConfig.from_value(value)
+            spec = self._policy_spec(config)
+            required = None if spec is None else spec.required_placement
+            if required is not None and configured.name != required:
+                raise ValueError(
+                    f"Routing policy {config.name!r} requires placement policy "
+                    f"{required!r}, not the configured {configured.name!r}."
+                )
+
     def _placement_planner(self, name: str) -> PlacementPlanner:
         try:
             return self._placement_planners[name]
@@ -459,19 +510,25 @@ class MoELoadBalancer:
         executed: list[str] = []
         skipped: list[str] = []
 
+        if request.policies:
+            self._check_routing_overrides(request.policies)
         policy_values = request.policies or self._routing_pipeline.post_topk_policies
         for policy_value in policy_values:
             policy_config = RoutingPolicyConfig.from_value(policy_value)
+            router = self._routing_policies.get(policy_config.name)
+            # Check the built router before filtering. An override can omit its options.
+            if policy_config.enabled_stages is not None and getattr(router, "requires_all_stages", False):
+                raise ValueError(
+                    f"{policy_config.name} requires all stages and cannot use enabled_stages."
+                )
             if not policy_config.should_run_for_stage(request.stage):
                 skipped.append(policy_config.name)
                 continue
-            try:
-                router = self._routing_policies[policy_config.name]
-            except KeyError as exc:
+            if router is None:
                 raise ValueError(
                     f"Unknown routing policy {policy_config.name!r}; registered "
                     f"policies are {sorted(self._routing_policies)}."
-                ) from exc
+                )
 
             if router.phase is RoutingPhase.PHYSICAL_ROUTING:
                 if ran_physical_policy or ran_shared_policy:
@@ -502,21 +559,18 @@ class MoELoadBalancer:
                 if current_physical is None:
                     current_physical = _default_physical_routing(request)
 
-                # The shared-expert policy levels this rank's own contribution,
-                # so it reads this rank's realised routed load.
-                routed_rank_load = self._rank_load_counter(
-                    current_physical,
-                    request.placement,
-                    policy_config,
-                )
-
                 spec = self._policy_spec(policy_config)
-                if spec is not None and spec.rank_load == "global":
+                # Routers registered without a spec keep the default local view.
+                view = spec.rank_load if spec is not None else "local"
+                routed_rank_load = active_rank_token_count = None
+                if view is not None:
+                    routed_rank_load = self._rank_load_counter(
+                        current_physical, request.placement, policy_config
+                    )
+                if view == "global":
                     routed_rank_load, active_rank_token_count = self._global_rank_load(
                         routed_rank_load, request
                     )
-                else:
-                    active_rank_token_count = None
 
                 policy_request = replace(
                     request,
