@@ -140,6 +140,54 @@ print(plan.physical_to_logical_map)
 
 The returned plan assigns eight physical slots per layer to four logical experts. The serving framework loads or moves the weights and commits the placement before using it for L2 routing.
 
+### Offline covariance-aware placement
+
+Use `static_cov` to fit a fixed L1 map on CPU for a single node with all EP ranks active.
+Collect raw logical expert counts across the EP group for each time window. Stack at
+least two consecutive windows as `[windows, layers, logical_experts]`. A single sum
+over time loses information about which experts are busy together. For separate
+prefill and decode workers, fit each map from its own representative windows.
+
+```python
+import json
+from pathlib import Path
+
+import torch
+
+from evenmoe import MoELoadBalancer
+from evenmoe.adapters.sglang import to_placement_request
+
+# Four windows, one layer, four experts. Experts 0 and 2 are busy together.
+counts = torch.tensor([[[8, 0, 8, 0]], [[0, 8, 0, 8]]] * 2)
+request = to_placement_request(
+    counts,
+    num_physical_experts=4,
+    num_local_physical_experts=2,
+    num_nodes=1,
+    algorithm="static_cov",
+)
+plan = MoELoadBalancer().plan_placement(request)
+mapping = {"physical_to_logical_map": plan.physical_to_logical_map.tolist()}
+Path("placement.json").write_text(json.dumps(mapping))
+```
+
+The example puts experts 0 and 3 on one rank and 1 and 2 on the other.
+For SGLang, load a map matching the model and EP layout with
+`--init-expert-location placement.json` and leave periodic EPLB disabled.
+The example uses zero redundant experts. If you add physical slots, match the
+server's replica budget. The load estimate assumes equal traffic per replica.
+
+The planner compares DeepSeek EPLB against a candidate that prioritizes experts
+by mean plus standard deviation and spreads correlated loads across ranks.
+It fits both on the first half of the windows, scores them on the second half,
+then swaps halves. The score averages the busiest rank's load divided by the
+mean rank load over nonempty windows, giving each half equal weight. A layer
+uses the covariance candidate only when it reduces this score by more than
+0.002. Both maps are refitted on all windows for the final selection.
+Inspect `plan.metadata["covariance_layers"]` and `plan.metadata["validation_gain"]`
+for the per-layer selection mask and absolute score reduction. Refit if the
+workload changes.
+
 ## Guidance
 
 Install EvenMoE and DeepEP into the serving framework's Python environment. The examples below target the linked integration branches, not stock framework releases. Replace the model path with a compatible MoE checkpoint that fits the available GPU memory.
