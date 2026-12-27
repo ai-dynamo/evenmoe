@@ -231,6 +231,34 @@ def test_elasticity_aware_requires_framework_supplied_active_ranks():
         )
 
 
+def _elasticity_aware(active_ranks: torch.Tensor):
+    return rebalance_experts(
+        tokens_per_expert=_COUNTS,
+        num_physical_experts=12,
+        num_local_physical_experts=3,
+        num_groups=4,
+        num_nodes=2,
+        algorithm=EplbAlgorithm.elasticity_aware,
+        active_ranks=active_ranks,
+    )
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("beyond", [[False, False], [True, False], [True, True]])
+def test_elasticity_aware_ignores_ranks_beyond_the_ep_size(beyond):
+    """SGLang's mask has ``--max-ep-size`` entries, which can exceed the EP size."""
+    wide = _elasticity_aware(torch.cat([_ACTIVE_RANKS, torch.tensor(beyond)]))
+
+    for got, expected in zip(wide, _elasticity_aware(_ACTIVE_RANKS), strict=True):
+        assert torch.equal(got, expected)
+
+
+@pytest.mark.unit
+def test_elasticity_aware_rejects_a_mask_shorter_than_the_ep_size():
+    with pytest.raises(ValueError, match="active_ranks must cover num_gpus"):
+        _elasticity_aware(_ACTIVE_RANKS[:3])
+
+
 @pytest.mark.unit
 @pytest.mark.parametrize(
     "algorithm",
